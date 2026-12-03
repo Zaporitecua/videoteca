@@ -582,7 +582,11 @@ function setupPlayer(v, next, tok) {
     bufEl.style.width = `${dur ? Math.min(100, ((compat ? offset : 0) + end) / dur * 100) : 0}%`;
   };
   let raf = 0;
-  const loop = () => { if (box.classList.contains("ui")) paint(); raf = vid.paused ? 0 : requestAnimationFrame(loop); };
+  const loop = () => {
+    if (box.classList.contains("ui")) paint();
+    renderCues();
+    raf = vid.paused ? 0 : requestAnimationFrame(loop);
+  };
   vid.addEventListener("play", () => { if (!raf) raf = requestAnimationFrame(loop); });
   ["timeupdate", "progress", "seeked", "loadedmetadata", "pause"].forEach((ev) => vid.addEventListener(ev, paint));
 
@@ -667,29 +671,38 @@ function setupPlayer(v, next, tok) {
   });
 
   // --------------------------------------------------------------- subtítulos
-  // Se dibujan aquí (no los dibuja el navegador) para que suban cuando aparecen los
-  // controles y para poder correrlos en el modo compatible, donde el video empieza en otro punto.
-  let tracks = [], active = null;
+  // El navegador solo carga el archivo; cuáles se ven en cada momento lo decide esto, con la
+  // posición real del video (en el modo compatible el video empieza en otro punto: pos() lo
+  // corrige). Así también suben cuando aparecen los controles.
+  let tracks = [], active = null, cueList = [], maxDur = 0, shown = null;
+  const loadCues = () => {
+    const cl = active?.el.track.cues;
+    cueList = cl ? Array.from(cl, (c) => ({ s: c.startTime, e: c.endTime, c })).sort((a, b) => a.s - b.s) : [];
+    maxDur = cueList.reduce((m, x) => Math.max(m, x.e - x.s), 0);
+    shown = null;
+    renderCues();
+  };
   const renderCues = () => {
+    let key = "", act = [];
+    if (active && active.el.readyState < 2) key = "wait";
+    else if (active) {
+      const t = pos();
+      let lo = 0, hi = cueList.length;           // primer subtítulo que empieza después de t
+      while (lo < hi) { const m = (lo + hi) >> 1; if (cueList[m].s <= t) lo = m + 1; else hi = m; }
+      for (let i = lo - 1; i >= 0 && cueList[i].s >= t - maxDur; i--) if (cueList[i].e > t) act.unshift(cueList[i]);
+      key = act.map((x) => x.s).join(",");
+    }
+    if (key === shown) return;
+    shown = key;
     subsBox.textContent = "";
-    if (!active) return;
-    if (active.el.readyState === 1) { subsBox.innerHTML = `<span class="wait">${tr("pc.cc_loading")}</span>`; return; }
-    for (const c of active.el.track.activeCues || []) {
+    if (key === "wait") { subsBox.innerHTML = `<span class="wait">${tr("pc.cc_loading")}</span>`; return; }
+    for (const x of act) {
       const line = document.createElement("span");
-      try { line.append(c.getCueAsHTML()); } catch { line.textContent = c.text; }
+      try { line.append(x.c.getCueAsHTML()); } catch { line.textContent = x.c.text; }
       subsBox.append(line);
     }
   };
-  const shiftCues = () => {
-    const cues = active?.el.track.cues;
-    if (!cues) return;
-    const off = compat ? offset : 0;
-    for (const c of cues) {
-      if (c._s == null) { c._s = c.startTime; c._e = c.endTime; }
-      c.startTime = c._s - off;
-      c.endTime = c._e - off;
-    }
-  };
+  ["timeupdate", "seeked", "loadedmetadata"].forEach((ev) => vid.addEventListener(ev, renderCues));
   const syncCc = () => {
     const b = pcb("cc");
     b.innerHTML = `<i class="bi bi-badge-cc${active ? "-fill" : ""}"></i>`;
@@ -701,13 +714,12 @@ function setupPlayer(v, next, tok) {
     for (const x of tracks) x.el.track.mode = "disabled";
     active = t;
     if (t) {
-      t.el.track.mode = "hidden";          // el navegador la carga y avisa, pero no la dibuja
+      t.el.track.mode = "hidden";          // el navegador la carga, pero no la dibuja
       store.set("vt.cc", t.info.lang || "on");
-      shiftCues();
     } else {
       store.set("vt.cc", "");
     }
-    renderCues();
+    loadCues();
     syncCc();
   };
   const toggleCc = () => {
@@ -728,8 +740,7 @@ function setupPlayer(v, next, tok) {
       vid.append(el);
       el.track.mode = "disabled";
       const t = { info, el };
-      el.track.addEventListener("cuechange", () => { if (active === t) renderCues(); });
-      el.addEventListener("load", () => { if (active === t) { shiftCues(); renderCues(); } });
+      el.addEventListener("load", () => { if (active === t) loadCues(); });
       el.addEventListener("error", () => { if (active === t) { chooseTrack(null); toast(tr("pc.cc_error"), info.lang || "", true); } });
       return t;
     });
@@ -798,8 +809,8 @@ function setupPlayer(v, next, tok) {
     if (tok !== token) return;
     offset = start;
     vid.src = `media/${v.id}/compat?t=${start}`;
-    shiftCues();
     paint();
+    renderCues();
     if (play) vid.play().catch(() => {});
   }
   let reloads = 0;
@@ -807,7 +818,6 @@ function setupPlayer(v, next, tok) {
     compat = false;
     offset = 0;
     markCompat();
-    shiftCues();
     vid.src = `media/${v.id}${reloads ? `?r=${reloads}` : ""}`;
     if (t > 0) vid.addEventListener("loadedmetadata", () => { try { vid.currentTime = t; } catch { /* nada */ } }, { once: true });
     if (play) vid.play().catch(() => {});
