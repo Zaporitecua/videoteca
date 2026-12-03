@@ -1,0 +1,14 @@
+# configuración local (rutas de tu equipo)
+.env
+
+# Python
+__pycache__/
+*.pyc
+
+# restos de Windows al copiar archivos desde WSL
+*:Zone.Identifier
+Thumbs.db
+desktop.ini
+
+# imágenes de fondo locales (el fondo se sube desde la app y vive en el volumen de datos)
+app/static/bg.*

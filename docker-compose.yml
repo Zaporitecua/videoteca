@@ -1,0 +1,32 @@
+services:
+  videoteca:
+    build: .
+    image: videoteca:latest
+    container_name: videoteca
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"     # http://localhost:8080 · another port: PORT=8081 in .env
+    environment:
+      # Name shown at the top. Empty = "My videoteca" / "Mi videoteca", depending on the language.
+      LIBRARY_NAME: ${LIBRARY_NAME:-}
+      # What the app can see of your computer, read-only. On WSL, /mnt holds your Windows
+      # drives (C:, D:…); from the app (settings button) you pick any folder inside it.
+      HOST_DIR: ${HOST_DIR:-/mnt}
+      # Optional starting folder (set it in .env). It can be changed later from the app.
+      VIDEOS_DIR: ${VIDEOS_DIR:-}
+      SCAN_INTERVAL: "60"        # seconds between checks for new, deleted or moved videos
+      FFMPEG_JOBS: "2"           # videos analyzed / thumbnails generated in parallel
+      THUMB_WIDTH: "960"         # thumbnail width (16:9)
+      APP_USER: "admin"
+      APP_PASSWORD: ""           # if set, the browser asks for user and password (Basic Auth)
+      MAX_UPLOAD_MB: "64"        # largest background image that can be uploaded (a 4K PNG fits)
+    volumes:
+      # Your drives, READ-ONLY: the app never modifies your files.
+      # To narrow it down, put something like HOST_DIR=/mnt/c/Users/YOUR_USER in .env
+      # On SELinux hosts (Fedora, RHEL, Oracle Linux) use :ro,z
+      - ${HOST_DIR:-/mnt}:/host:ro
+      # Titles, thumbnails, settings, your background image and cache
+      - datos:/data
+
+volumes:
+  datos:

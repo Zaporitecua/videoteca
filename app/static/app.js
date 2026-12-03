@@ -1,0 +1,1374 @@
+// Videoteca — frontend sin frameworks
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// localStorage puede fallar (modo privado, bloqueado): todo va en try/catch
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* sin almacenamiento */ } },
+};
+
+// ----------------------------------------------------------------- idioma ---
+// Los textos vienen del servidor (app/i18n.py) ya en el idioma de quien abre la página.
+const I18N = window.I18N || { lang: "en", locale: "en-US", s: {}, phrases: [] };
+const LANG = I18N.lang, LOCALE = I18N.locale;
+// tr("watch.in", { folder }) · con { n } elige singular o plural
+function tr(key, vars = {}) {
+  let s = I18N.s[key];
+  if (s == null) return key;
+  if (Array.isArray(s)) s = s[vars.n === 1 ? 0 : 1];
+  return s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? vars[k] : m));
+}
+const tn = (key, n) => tr(key, { n });
+const PHRASES = I18N.phrases.length ? I18N.phrases : [""];
+function setLang(l) {
+  document.cookie = `vt_lang=${l}; path=/; max-age=31536000; samesite=lax`;
+  location.reload();
+}
+
+const view = $("#view");
+const modal = $("#modal");
+const NAME = window.LIBRARY_NAME || "videoteca";
+let cleanup = null;      // se ejecuta al salir de la vista actual
+let refreshView = null;  // recarga la vista actual sin perder el reproductor
+let token = 0;           // descarta respuestas de vistas que ya se cerraron
+let current = null;      // reproductor activo: { id, pos() }
+
+// ---------------------------------------------------------------- formato ---
+function fmtBytes(n) {
+  if (n == null) return "";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i > 1 ? 1 : 0)} ${u[i]}`;
+}
+function fmtDur(s) {
+  if (s == null || !isFinite(s)) return "";
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+function fmtClock(s) {
+  const whole = Math.floor(s);
+  return `${fmtDur(whole)}.${String(Math.floor((s - whole) * 100)).padStart(2, "0")}`;
+}
+const rtf = new Intl.RelativeTimeFormat(LANG, { numeric: "auto" });
+function ago(ts) {
+  if (!ts) return "";
+  const s = ts - Date.now() / 1000;
+  for (const [u, sec] of [["year", 31536000], ["month", 2592000], ["week", 604800], ["day", 86400], ["hour", 3600], ["minute", 60]]) {
+    if (Math.abs(s) >= sec) return rtf.format(Math.round(s / sec), u);
+  }
+  return tr("just_now");
+}
+const fmtDate = (ts) => ts ? new Date(ts * 1000).toLocaleString(LOCALE, { dateStyle: "long", timeStyle: "short" }) : "";
+function resLabel(w, h) {
+  if (!w || !h) return "";
+  const m = Math.min(w, h);
+  for (const [th, l] of [[4320, "8K"], [2160, "4K"], [1440, "1440p"], [1080, "1080p"], [720, "720p"], [480, "480p"], [360, "360p"], [240, "240p"]]) {
+    if (m >= th * 0.9) return l;
+  }
+  return `${m}p`;
+}
+const CODEC = { h264: "H.264", hevc: "H.265", vp9: "VP9", vp8: "VP8", av1: "AV1", mpeg4: "MPEG-4", msmpeg4v3: "DivX",
+  mpeg2video: "MPEG-2", mpeg1video: "MPEG-1", wmv3: "WMV", flv1: "FLV", theora: "Theora", aac: "AAC", opus: "Opus",
+  mp3: "MP3", vorbis: "Vorbis", flac: "FLAC", ac3: "AC-3", eac3: "E-AC-3", dts: "DTS", wmav2: "WMA" };
+const codec = (c) => CODEC[c] || (c || "").toUpperCase();
+const encPath = (p) => p.split("/").map(encodeURIComponent).join("/");
+const folderHref = (p) => (p ? `#/f/${encPath(p)}` : "#/");
+const thumbUrl = (v) => `thumb/${v.id}.jpg?v=${v.tv}`;
+
+function toast(title, sub = "", bad = false, icon = null) {
+  const el = document.createElement("div");
+  el.className = "toast-msg" + (bad ? " bad" : "");
+  el.innerHTML = `<i class="bi ${icon || (bad ? "bi-exclamation-circle" : "bi-check2-circle")}"></i>
+    <div><b>${esc(title)}</b><small>${esc(sub)}</small></div>`;
+  $("#toasts").appendChild(el);
+  setTimeout(() => el.remove(), 5500);
+}
+
+// X-Videoteca: el servidor rechaza cambios que no lo traigan (otro sitio no puede ponerlo)
+async function api(url, opts = {}) {
+  const r = await fetch(url, { cache: "no-store", ...opts, headers: { "X-Videoteca": "1", ...(opts.headers || {}) } });
+  let data = null;
+  try { data = await r.json(); } catch { /* sin cuerpo JSON */ }
+  if (!r.ok) throw new Error(data?.error || `Error ${r.status}`);
+  return data;
+}
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* http sin contexto seguro */ }
+  const ta = Object.assign(document.createElement("textarea"), { value: text });
+  ta.style.cssText = "position:fixed;opacity:0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { /* nada */ }
+  ta.remove();
+  return ok;
+}
+
+// Las miniaturas aparecen suaves cuando terminan de cargar
+document.addEventListener("load", (e) => { if (e.target.tagName === "IMG") e.target.classList.add("ok"); }, true);
+
+// Miniaturas con pocas conexiones a la vez. El navegador solo abre ~6 por servidor: si
+// todas se iban en miniaturas que ffmpeg seguía generando, el video se quedaba esperando
+// su turno para pedir el siguiente pedazo (eso era lo que lo trababa al saltar o reanudar).
+const thumbQ = [];
+let thumbBusy = 0;
+const thumbLimit = () => { const v = $("#player"); return v && !v.paused ? 1 : 3; };
+const thumbIO = "IntersectionObserver" in window ? new IntersectionObserver((ents) => {
+  for (const e of ents) if (e.isIntersecting) { thumbIO.unobserve(e.target); thumbQ.push(e.target); }
+  pumpThumbs();
+}, { rootMargin: "300px 0px" }) : null;
+function pumpThumbs() {
+  while (thumbBusy < thumbLimit() && thumbQ.length) {
+    const img = thumbQ.shift();
+    if (!img.isConnected || img.getAttribute("src")) continue;
+    thumbBusy++;
+    let done = false;
+    const finish = () => { if (done) return; done = true; thumbBusy--; pumpThumbs(); };
+    img.addEventListener("load", finish, { once: true });
+    img.addEventListener("error", finish, { once: true });
+    setTimeout(finish, 30000);
+    img.src = img.dataset.src;
+  }
+}
+function watchThumbs() {
+  $$("img[data-src]:not([src]):not([data-q])").forEach((img) => {
+    img.dataset.q = "1";
+    thumbIO ? thumbIO.observe(img) : (img.src = img.dataset.src);
+  });
+}
+new MutationObserver(watchThumbs).observe(document.body, { childList: true, subtree: true });
+
+// ------------------------------------------------------- avance visto ---
+const progress = store.get("vt.progress", {});
+function saveProgress(id, t, d) {
+  if (!id || !d) return;
+  // menos de 10 s no cuenta como "lo dejaste a medias": así no se llena de barritas
+  if (t < 10 && t < d - 5) {
+    if (progress[id]) { delete progress[id]; store.set("vt.progress", progress); }
+    return;
+  }
+  progress[id] = [Math.round(t), Math.round(d), Date.now()];
+  const keys = Object.keys(progress);
+  if (keys.length > 800) keys.sort((a, b) => progress[a][2] - progress[b][2]).slice(0, keys.length - 800).forEach((k) => delete progress[k]);
+  store.set("vt.progress", progress);
+}
+const progressCount = () => Object.keys(progress).length;
+function clearProgress() {
+  const n = progressCount();
+  if (!n) return false;
+  if (!confirm(tr("progress.confirm", { videos: tn("n_videos", n) }))) return false;
+  for (const k of Object.keys(progress)) delete progress[k];
+  store.set("vt.progress", progress);
+  $$(".watched").forEach((el) => el.remove());
+  $$("[data-clear-progress]").forEach((el) => el.remove());
+  toast(tr("progress.cleared"), tr("progress.cleared_sub", { videos: tn("n_videos", n) }), false, "bi-eraser");
+  return true;
+}
+function watchedPct(v) {
+  const p = progress[v.id];
+  if (!p || !v.duration) return 0;
+  return p[0] >= v.duration - 5 ? 100 : Math.min(100, (p[0] / v.duration) * 100);
+}
+
+// ------------------------------------------------------------- frases ---
+// Poseer tus archivos vs. rentarlos (textos en i18n.py): cambia en cada visita, clic para otra.
+function pickPhrase() {
+  const last = store.get("vt.phrase", -1);
+  let i = 0;
+  if (last >= 0) {
+    do { i = Math.floor(Math.random() * PHRASES.length); } while (i === last && PHRASES.length > 1);
+  }
+  store.set("vt.phrase", i);
+  return PHRASES[i];
+}
+
+// ------------------------------------------------------------ ordenar ---
+const collator = new Intl.Collator(LANG, { numeric: true, sensitivity: "base" });
+const SORTS = {
+  name: [tr("sort.name"), (a, b) => collator.compare(a.title, b.title)],
+  recent: [tr("sort.recent"), (a, b) => (b.added || 0) - (a.added || 0)],
+  old: [tr("sort.old"), (a, b) => (a.added || 0) - (b.added || 0)],
+  long: [tr("sort.long"), (a, b) => (b.duration || 0) - (a.duration || 0)],
+  big: [tr("sort.big"), (a, b) => (b.size || 0) - (a.size || 0)],
+};
+function sortVideos(list, key) {
+  const fn = (SORTS[key] || SORTS.name)[1];
+  return [...list].sort((a, b) => (!a.id - !b.id) || fn(a, b) || collator.compare(a.name, b.name));
+}
+
+// ------------------------------------------------------------ tarjetas ---
+const SL = '<span class="sl">/</span>';
+
+function videoCard(v, showFolder = false) {
+  if (!v.id) {
+    return `<div class="vcard pending"><div class="thumb"><div class="ph"><i class="bi bi-hourglass-split"></i></div></div>
+      <div class="info"><div class="title">${esc(v.title)}</div><div class="meta">${tr("card.analyzing")}</div></div></div>`;
+  }
+  const pct = watchedPct(v);
+  let flag = "";
+  if (!v.readable) flag = `<span class="flag bad">${tr("card.unreadable")}</span>`;
+  else if (!v.has_video) flag = `<span class="flag">${tr("card.audio")}</span>`;
+  const meta = [resLabel(v.width, v.height), fmtBytes(v.size).toLowerCase()].filter(Boolean).join(SL) +
+    (showFolder ? `${SL}${esc(v.folder || tr("home"))}` : v.added ? `<span class="hide-sm">${SL}${esc(ago(v.added))}</span>` : "");
+  return `<a class="vcard" href="#/v/${v.id}" title="${esc(v.title)}">
+    <div class="thumb">
+      <div class="ph"><i class="bi ${v.has_video ? "bi-film" : "bi-music-note-beamed"}"></i></div>
+      <img data-src="${thumbUrl(v)}" data-id="${v.id}" decoding="async" alt="">
+      ${flag}
+      ${v.duration ? `<span class="dur">${fmtDur(v.duration)}</span>` : ""}
+      ${pct ? `<div class="watched"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}
+      <button type="button" class="quick" data-edit="${v.id}" title="${tr("card.edit")}"><i class="bi bi-pencil"></i></button>
+    </div>
+    <div class="info">
+      <div class="title" data-title-id="${v.id}">${esc(v.title)}</div>
+      <div class="meta">${meta}</div>
+    </div>
+  </a>`;
+}
+
+// Carpeta: sus miniaturas apiladas como fotos
+function folderCard(f) {
+  const pics = f.thumbs.slice(0, 3);
+  const layers = pics.length
+    ? pics.map((t, k) => `<div class="layer l${k + 1}" style="z-index:${3 - k}"><img data-src="thumb/${t.id}.jpg?v=${t.tv}" data-id="${t.id}" decoding="async" alt=""></div>`).reverse().join("")
+    : `<div class="layer l1"><div class="ph"><i class="bi bi-folder2"></i></div></div>`;
+  const meta = [fmtBytes(f.size).toLowerCase(), f.subfolders ? tn("n_subfolders", f.subfolders) : ""].filter(Boolean).join(SL);
+  return `<a class="vcard fcard" href="${folderHref(f.path)}" title="${esc(f.name)}">
+    <div class="stack">${layers}<span class="count"><i class="bi bi-collection-play"></i> ${f.count}</span></div>
+    <div class="info"><div class="title">${esc(f.name)}</div><div class="meta">${tn("n_videos", f.count)}${meta ? SL + meta : ""}</div></div>
+  </a>`;
+}
+
+function eyebrow(path, tail = "") {
+  const parts = path ? path.split("/") : [];
+  let acc = "";
+  const items = [parts.length || tail ? `<a href="#/">${tr("home")}</a>` : tr("home")];
+  parts.forEach((p, i) => {
+    acc = acc ? `${acc}/${p}` : p;
+    items.push(i === parts.length - 1 && !tail ? esc(p) : `<a href="${folderHref(acc)}">${esc(p)}</a>`);
+  });
+  if (tail) items.push(esc(tail));
+  return `<p class="eyebrow">${items.join('<span class="sl">/</span>')}</p>`;
+}
+
+const section = (title, n) => `<div class="sec"><h3>${title}</h3><span class="n">${String(n).padStart(2, "0")}</span></div>`;
+const loading = () => `<p class="empty"><i class="bi bi-arrow-repeat spin"></i> ${tr("loading")}</p>`;
+const footer = () => `<footer class="foot">
+    <span><b>videoteca</b> &nbsp;<em>· ${tr("footer")}</em></span>
+    <span class="jp">映像保管</span>
+  </footer>`;
+
+// ------------------------------------------------------------ carpetas ---
+function setupNeeded(msg) {
+  return `<section class="hero">${eyebrow("")}
+      <h1 class="display">${tr("hero.title")}</h1>
+      <p class="tagline">${esc(PHRASES[0])}</p>
+      <ul class="copy"><li>${esc(msg)}</li><li>${tr("setup.hint")}</li></ul>
+      <div class="chips"><button type="button" class="chip on" data-settings>${tr("setup.choose")}</button></div>
+    </section>` + footer();
+}
+
+function showBrowse(path, tok) {
+  view.innerHTML = loading();
+  let last = "", timer = null;
+  const phrase = path ? "" : pickPhrase();
+  const sort = () => store.get("vt.sort", "name");
+  const rec = () => store.get("vt.rec", false);
+
+  async function load() {
+    clearTimeout(timer);
+    let data;
+    try {
+      data = await api(`api/browse?path=${encodeURIComponent(path)}${rec() ? "&recursive=1" : ""}`);
+    } catch (err) {
+      if (tok !== token) return;
+      view.innerHTML = path
+        ? `<section class="hero">${eyebrow(path)}<p class="empty">${esc(err.message)}</p></section>`
+        : setupNeeded(err.message);
+      return;
+    }
+    if (tok !== token) return;
+    const sig = JSON.stringify(data) + sort() + rec();
+    if (sig !== last) { last = sig; render(data); }
+    if (data.pending > 0 || !data.ready) timer = setTimeout(load, 2000);
+  }
+
+  function render(data) {
+    const videos = sortVideos(data.videos, sort());
+    const total = data.videos.reduce((s, v) => s + (v.size || 0), 0);
+    const name = path ? path.split("/").pop() : "";
+    const copy = [
+      [data.folders.length ? tn("n_folders", data.folders.length) : "",
+        rec() && data.folders.length ? tr("browse.incl_sub", { videos: tn("n_videos", data.videos.length) }) : tn("n_videos", data.videos.length)]
+        .filter(Boolean).join(". ") + ".",
+      total ? tr("browse.stored", { size: fmtBytes(total).toLowerCase() }) : "",
+    ].filter(Boolean).map((l) => `<li>${esc(l)}</li>`).join("");
+    const chips = Object.entries(SORTS).map(([k, [l]]) =>
+      `<button type="button" class="chip${k === sort() ? " on" : ""}" data-sort="${k}">${esc(l)}</button>`).join("");
+    let html = `<section class="hero">
+        ${eyebrow(path)}
+        <h1 class="display${name.length > 14 ? " long" : ""}">${path ? esc(name) : tr("hero.title")}</h1>
+        ${path ? "" : `<p class="tagline" id="phrase" title="${tr("browse.phrase")}">${esc(phrase)}</p>`}
+        <ul class="copy">${copy}</ul>
+        <div class="chips"><span class="lbl">${tr("browse.sort")}</span>${chips}
+          ${data.folders.length ? `<button type="button" class="chip${rec() ? " on" : ""}" id="rec" title="${tr("browse.rec_tip")}">${tr("browse.rec")}</button>` : ""}
+          ${progressCount() ? `<button type="button" class="chip plain" data-clear-progress title="${tr("browse.clear_tip")}"><i class="bi bi-eraser"></i> ${tr("browse.clear")}</button>` : ""}
+        </div>
+      </section>`;
+    if (data.folders.length) {
+      html += section(tr("browse.folders"), data.folders.length) + `<div class="grid">${data.folders.map(folderCard).join("")}</div>`;
+    }
+    if (videos.length) {
+      html += section(tr("browse.videos"), videos.length) + `<div class="grid">${videos.map((v) => videoCard(v, rec())).join("")}</div>`;
+    } else if (!data.folders.length) {
+      html += `<p class="empty">${data.ready ? tr("browse.empty") : tr("browse.looking")}</p>`;
+    }
+    view.innerHTML = html + footer();
+    $$("[data-sort]").forEach((b) => b.addEventListener("click", () => { store.set("vt.sort", b.dataset.sort); last = ""; render(data); }));
+    $("#rec")?.addEventListener("click", () => { store.set("vt.rec", !rec()); last = ""; load(); });
+    $("#phrase")?.addEventListener("click", (e) => {
+      const el = e.currentTarget;
+      el.classList.add("swap");
+      setTimeout(() => { el.textContent = pickPhrase(); el.classList.remove("swap"); }, 220);
+    });
+  }
+
+  refreshView = () => { last = ""; load(); };
+  cleanup = () => clearTimeout(timer);
+  document.title = path ? `${path.split("/").pop()} · ${NAME}` : NAME;
+  load();
+}
+
+// ------------------------------------------------------------ búsqueda ---
+async function showSearch(q, tok) {
+  $("#q").value = q;
+  view.innerHTML = loading();
+  document.title = `${q} · ${NAME}`;
+  const load = async () => {
+    let data;
+    try { data = await api(`api/search?q=${encodeURIComponent(q)}`); } catch (err) { data = { videos: [] }; toast(tr("search.failed"), err.message, true); }
+    if (tok !== token) return;
+    const vids = sortVideos(data.videos, store.get("vt.sort", "name"));
+    view.innerHTML = `<section class="hero">${eyebrow("", tr("search.crumb"))}
+        <h1 class="display${q.length > 14 ? " long" : ""}">“${esc(q)}”</h1>
+        <ul class="copy"><li>${tr("search.count", { results: tn("n_results", vids.length) })}</li></ul></section>` +
+      (vids.length ? section(tr("search.results"), vids.length) + `<div class="grid">${vids.map((v) => videoCard(v, true)).join("")}</div>`
+        : `<p class="empty">${tr("search.empty")}</p>`) + footer();
+  };
+  refreshView = load;
+  load();
+}
+
+// --------------------------------------------------------- reproducción ---
+async function showWatch(id, tok) {
+  view.innerHTML = loading();
+  let data;
+  try { data = await api(`api/videos/${id}`); } catch (err) {
+    if (tok !== token) return;
+    view.innerHTML = `<p class="empty">${esc(err.message)} <a class="serif" href="#/">${tr("watch.back")}</a></p>`;
+    return;
+  }
+  if (tok !== token) return;
+  const v = data.video;
+  const sibs = sortVideos(data.siblings, store.get("vt.sort", "name"));
+  const idx = sibs.findIndex((s) => s.id === v.id);
+  const next = sibs.slice(idx + 1).find((s) => s.readable) || null;
+  document.title = `${v.title} · ${NAME}`;
+
+  const ytQuery = v.original.replace(/_+/g, " ").trim();
+  const specs = [
+    [resLabel(v.width, v.height), v.fps ? tr("watch.fps", { n: Math.round(v.fps) }) : ""].filter(Boolean).join(" ") || "",
+    [v.vcodec ? tr("watch.vcodec", { c: codec(v.vcodec) }) : "", v.acodec ? tr("watch.acodec", { c: codec(v.acodec) }) : ""].filter(Boolean).join(", "),
+    tr("watch.size", { size: fmtBytes(v.size).toLowerCase(), ext: esc(v.ext) }),
+    v.duration ? tr("watch.dur", { d: fmtDur(v.duration) }) : "",
+  ].filter(Boolean).map((l) => `<li>${l}.</li>`).join("");
+
+  view.innerHTML = `<div class="watch${store.get("vt.cine", false) ? " cine" : ""}" id="watch">
+    <div class="stage">
+      <div class="player ui paused" id="pbox">${v.readable ? playerHtml(v, next)
+        : `<div class="broken">${tr("watch.broken1")}<br>${tr("watch.broken2")}</div>`}</div>
+    </div>
+    <section class="winfo">
+      <h1 class="wtitle" data-title-id="${v.id}">${esc(v.title)}</h1>
+      <div class="wbar">
+        <div class="chips">
+          <button type="button" class="chip on" data-edit="${v.id}" title="${tr("watch.edit_tip")}">${tr("watch.edit")}</button>
+          ${v.readable ? `<button type="button" class="chip cine-chip" data-cine title="${tr("watch.cine_tip")}">${tr("watch.cine")}</button>` : ""}
+          <a class="chip" href="https://www.youtube.com/results?search_query=${encodeURIComponent(ytQuery)}" target="_blank" rel="noopener noreferrer"
+             title="${tr("watch.yt_tip")}">${tr("watch.yt")}</a>
+          ${v.readable ? `<button type="button" class="chip" id="w-compat" title="${tr("watch.compat_tip")}">${tr("watch.compat")}</button>` : ""}
+          <button type="button" class="chip plain" id="w-copy" title="${tr("watch.copy_tip")}"><i class="bi bi-clipboard"></i></button>
+          <a class="chip plain" href="download/${v.id}" title="${tr("watch.download_tip")}"><i class="bi bi-download"></i></a>
+        </div>
+      </div>
+
+      <div class="specs">
+        <ul>${specs}</ul>
+        <ul>
+          <li>${tr("watch.in", { folder: `<a href="${folderHref(v.folder)}"><b>${esc(v.folder || tr("home"))}</b></a>` })}</li>
+          <li>${tr("watch.modified", { date: esc(fmtDate(v.mtime).toLowerCase().replace(/\.?$/, ".")) })}</li>
+          <li class="file">${tr("watch.file")} <code>${esc(v.name)}</code></li>
+        </ul>
+      </div>
+    </section>
+    <aside class="side">
+      <div class="side-head">
+        <h3>${tr("watch.side")}<span class="n">${String(sibs.length).padStart(2, "0")}</span></h3>
+        <button type="button" class="chip${store.get("vt.autonext", true) ? " on" : ""}" id="autonext" title="${tr("watch.next_tip")}">${tr("watch.next")}</button>
+      </div>
+      <div class="side-list">${sibs.map((s) => miniCard(s, s.id === v.id)).join("")}</div>
+    </aside>
+  </div>`;
+
+  syncCine();
+  $("#autonext").addEventListener("click", (e) => {
+    const on = !store.get("vt.autonext", true);
+    store.set("vt.autonext", on);
+    e.currentTarget.classList.toggle("on", on);
+  });
+  $("#w-copy").addEventListener("click", async () => {
+    toast(await copyText(v.name) ? tr("watch.copied") : tr("watch.copy_fail"), v.name, false, "bi-clipboard-check");
+  });
+  // centra el video actual dentro de la lista lateral, sin mover la página
+  const list = $(".side-list"), now = $(".mini.now");
+  if (list && now && list.scrollHeight > list.clientHeight) list.scrollTop = now.offsetTop - list.offsetTop - 60;
+
+  refreshView = async () => {
+    const d = await api(`api/videos/${id}`).catch(() => null);
+    if (!d || tok !== token) return;
+    patchVideo(d.video);
+  };
+  if (v.readable) setupPlayer(v, next, tok);
+}
+
+// Modo cine (como en YouTube): el reproductor ocupa todo el ancho y la lista baja junto a la info.
+function syncCine() {
+  const w = $("#watch");
+  if (!w) return;
+  const on = w.classList.contains("cine");
+  $$("[data-cine]").forEach((b) => {
+    b.classList.toggle("on", on);
+    b.title = on ? tr("watch.cine_off") : b.classList.contains("cine-btn") ? tr("watch.cine_btn") : tr("watch.cine_tip");
+  });
+}
+function toggleCine() {
+  const w = $("#watch");
+  if (!w || !$("#player")) return;
+  const on = !w.classList.contains("cine");
+  w.classList.toggle("cine", on);
+  store.set("vt.cine", on);
+  syncCine();
+  if (on) window.scrollTo({ top: 0, behavior: "smooth" });
+}
+const setScrollbar = () => document.documentElement.style.setProperty("--sbw", `${innerWidth - document.documentElement.clientWidth}px`);
+addEventListener("resize", setScrollbar);
+setScrollbar();
+
+function miniCard(s, now) {
+  if (!s.id) return "";
+  const pct = watchedPct(s);
+  return `<a class="mini${now ? " now" : ""}" href="#/v/${s.id}">
+    <div class="thumb"><img data-src="${thumbUrl(s)}" data-id="${s.id}" alt="">
+      ${s.duration ? `<span class="dur">${fmtDur(s.duration)}</span>` : ""}
+      ${pct ? `<div class="watched"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}</div>
+    <div class="txt"><div class="title" data-title-id="${s.id}">${esc(s.title)}</div>
+      <div class="meta">${[resLabel(s.width, s.height), fmtBytes(s.size).toLowerCase()].filter(Boolean).join(SL)}</div></div>
+  </a>`;
+}
+
+// ------------------------------------------------------ reproductor ---
+// Controles propios (como YouTube) en vez de los del navegador: así subtítulos, velocidad,
+// modo cine y pantalla completa siempre están a la vista, iguales en Chrome, Edge y Firefox.
+const RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+let rateNow = 1;            // la velocidad se conserva de un video al siguiente (hasta recargar)
+
+function playerHtml(v, next) {
+  const b = (k, icon, extra = "") => `<button type="button" class="pc-b" data-pc="${k}"${extra}><i class="bi bi-${icon}"></i></button>`;
+  return `<video id="player" playsinline preload="metadata" poster="${thumbUrl(v)}"></video>
+    <div class="psubs" id="psubs"></div>
+    <div class="pspin"><i class="bi bi-arrow-repeat spin"></i></div>
+    <div class="pc" id="pc">
+      <div class="pc-seek" id="pc-seek" aria-label="${tr("watch.position")}">
+        <div class="pc-rail"><i class="pc-buf" id="pc-buf"></i><i class="pc-done" id="pc-done"></i></div>
+        <i class="pc-knob" id="pc-knob"></i><span class="pc-tip" id="pc-tip"></span>
+      </div>
+      <div class="pc-row">
+        ${b("play", "play-fill", ` title="${tr("pc.play")}"`)}
+        ${next ? `<a class="pc-b pc-next" href="#/v/${next.id}" title="${esc(tr("pc.next", { title: next.title }))}"><i class="bi bi-skip-end-fill"></i></a>` : ""}
+        <div class="pc-vol">${b("mute", "volume-up-fill")}
+          <input type="range" class="pc-vr" id="pc-vr" min="0" max="1" step="0.05" aria-label="${tr("pc.volume")}"></div>
+        <span class="pc-time" id="pc-time">0:00 / ${fmtDur(v.duration)}</span>
+        <span class="pc-sp"></span>
+        ${b("cc", "badge-cc", ` title="${tr("pc.cc")}"`)}
+        <button type="button" class="pc-b pc-rate" data-pc="speed" title="${tr("pc.speed")}">1x</button>
+        ${document.pictureInPictureEnabled ? b("pip", "pip", ` title="${tr("pc.pip")}"`) : ""}
+        <button type="button" class="pc-b cine-btn" data-cine title="${tr("watch.cine_btn")}"><svg viewBox="0 0 24 24" aria-hidden="true"><rect class="wide" x="2.5" y="6" width="19" height="12" rx="2"/><rect class="narrow" x="5.5" y="7.5" width="13" height="9" rx="1.5"/></svg></button>
+        ${b("fs", "fullscreen", ` title="${tr("pc.fs")}"`)}
+      </div>
+      <div class="pc-menu" id="pc-menu" hidden></div>
+    </div>`;
+}
+
+// "spa" → "Español", "en-US" → "Inglés (Estados Unidos)"; con el idioma de la interfaz
+function langName(code) {
+  if (!code || /^(und|zxx|mis|mul)$/i.test(code)) return "";
+  try {
+    const n = new Intl.DisplayNames([LANG], { type: "language" }).of(code.replace(/_/g, "-"));
+    return n.charAt(0).toUpperCase() + n.slice(1);
+  } catch { return code; }
+}
+const trackLabel = (t, i) => (t.title || langName(t.lang) || tr("pc.cc_track", { n: i + 1 })) + (t.forced ? ` ${tr("pc.cc_forced")}` : "");
+
+function setupPlayer(v, next, tok) {
+  const vid = $("#player"), box = $("#pbox"), pc = $("#pc"), menu = $("#pc-menu"), btn = $("#w-compat");
+  const seekEl = $("#pc-seek"), tip = $("#pc-tip"), vr = $("#pc-vr"), subsBox = $("#psubs");
+  const doneEl = $("#pc-done"), knobEl = $("#pc-knob"), timeEl = $("#pc-time"), bufEl = $("#pc-buf");
+  const pcb = (k) => $(`[data-pc="${k}"]`, pc);
+  const dur = v.duration || 0;
+  let compat = false, offset = 0, lastSave = 0, scrub = null, lastPointer = "mouse", alive = true;
+  const pos = () => (compat ? offset : 0) + (vid.currentTime || 0);
+
+  // ------------------------------------------------ controles visibles / ocultos
+  // Visibles en pausa o al mover el mouse; reproduciendo se van a los 2.5 s (y el cursor también).
+  let uiTimer;
+  const keepUi = () => vid.paused || !menu.hidden || scrub != null || pc.matches(":hover");
+  const hideLater = () => {
+    clearTimeout(uiTimer);
+    uiTimer = setTimeout(() => { if (keepUi()) hideLater(); else box.classList.remove("ui"); }, 2500);
+  };
+  const showUi = () => { box.classList.add("ui"); hideLater(); };
+  box.addEventListener("pointermove", (e) => { if (e.pointerType === "mouse") showUi(); });
+  box.addEventListener("pointerdown", (e) => { lastPointer = e.pointerType; }, true);
+  // (tras un toque, el navegador manda un mouseleave de mentira: ese no cuenta)
+  box.addEventListener("mouseleave", () => {
+    if (lastPointer === "mouse" && !keepUi()) { clearTimeout(uiTimer); box.classList.remove("ui"); }
+  });
+
+  // ------------------------------------------------------------- reproducir
+  const togglePlay = () => { if (vid.paused || vid.ended) vid.play().catch(() => {}); else vid.pause(); };
+  const syncPlay = () => {
+    const b = pcb("play");
+    b.innerHTML = `<i class="bi bi-${vid.paused ? "play" : "pause"}-fill"></i>`;
+    b.title = tr(vid.paused ? "pc.play" : "pc.pause");
+    box.classList.toggle("paused", vid.paused);
+  };
+  vid.addEventListener("play", () => { syncPlay(); hideLater(); });
+  vid.addEventListener("pause", () => { syncPlay(); clearTimeout(uiTimer); box.classList.add("ui"); });
+  vid.addEventListener("click", () => {
+    if (!menu.hidden) { closeMenu(); return; }
+    // en pantallas táctiles el primer toque solo muestra los controles
+    if (lastPointer !== "mouse" && !box.classList.contains("ui")) { showUi(); return; }
+    togglePlay(); showUi();
+  });
+  vid.addEventListener("dblclick", () => toggleFs());
+
+  // ----------------------------------------------------- barra de avance y tiempo
+  const paint = () => {
+    if (tok !== token) return;
+    const t = scrub ?? pos();
+    const f = dur ? Math.min(1, Math.max(0, t / dur)) : 0;
+    doneEl.style.width = `${f * 100}%`;
+    knobEl.style.left = `${f * 100}%`;
+    timeEl.textContent = `${fmtDur(t)} / ${fmtDur(dur)}`;
+    let end = 0;
+    const br = vid.buffered;
+    for (let i = 0; i < br.length; i++) if (br.start(i) <= vid.currentTime + 1) end = Math.max(end, br.end(i));
+    bufEl.style.width = `${dur ? Math.min(100, ((compat ? offset : 0) + end) / dur * 100) : 0}%`;
+  };
+  let raf = 0;
+  const loop = () => { if (box.classList.contains("ui")) paint(); raf = vid.paused ? 0 : requestAnimationFrame(loop); };
+  vid.addEventListener("play", () => { if (!raf) raf = requestAnimationFrame(loop); });
+  ["timeupdate", "progress", "seeked", "loadedmetadata", "pause"].forEach((ev) => vid.addEventListener(ev, paint));
+
+  const seekTo = (t) => {
+    t = Math.max(0, dur ? Math.min(dur - 0.3, t) : t);
+    if (compat) startCompat(t, !vid.paused);
+    else { try { vid.currentTime = t; } catch { /* todavía sin metadatos */ } }
+    paint(); showUi();
+  };
+  const tAt = (x) => { const r = seekEl.getBoundingClientRect(); return dur * Math.min(1, Math.max(0, (x - r.left) / r.width)); };
+  seekEl.addEventListener("pointermove", (e) => {
+    if (!dur) return;
+    const r = seekEl.getBoundingClientRect(), t = tAt(e.clientX);
+    tip.textContent = fmtDur(t);
+    const half = tip.offsetWidth / 2;
+    tip.style.left = `${Math.min(r.width - half, Math.max(half, e.clientX - r.left))}px`;
+    if (scrub != null) { scrub = t; paint(); }
+  });
+  seekEl.addEventListener("pointerdown", (e) => {
+    if (!dur || e.button !== 0) return;
+    seekEl.setPointerCapture(e.pointerId);
+    scrub = tAt(e.clientX);
+    seekEl.classList.add("drag");
+    paint();
+  });
+  seekEl.addEventListener("pointerup", () => {
+    if (scrub == null) return;
+    const t = scrub;
+    scrub = null;
+    seekEl.classList.remove("drag");
+    seekTo(t);
+  });
+  seekEl.addEventListener("pointercancel", () => { scrub = null; seekEl.classList.remove("drag"); paint(); });
+
+  // ------------------------------------------------------------------ volumen
+  vid.volume = Math.min(1, Math.max(0, +store.get("vt.vol", 1) || 0));
+  vid.muted = !!store.get("vt.muted", false);
+  const syncVol = () => {
+    const m = vid.muted || vid.volume === 0, b = pcb("mute");
+    b.innerHTML = `<i class="bi bi-volume-${m ? "mute" : vid.volume < 0.5 ? "down" : "up"}-fill"></i>`;
+    b.title = tr(m ? "pc.unmute" : "pc.mute");
+    vr.value = m ? 0 : vid.volume;
+    vr.style.setProperty("--v", `${(m ? 0 : vid.volume) * 100}%`);
+  };
+  const toggleMute = () => { vid.muted = !vid.muted; if (!vid.muted && vid.volume === 0) vid.volume = 0.5; };
+  vid.addEventListener("volumechange", () => { syncVol(); store.set("vt.vol", vid.volume); store.set("vt.muted", vid.muted); });
+  vr.addEventListener("input", () => { vid.volume = +vr.value; vid.muted = +vr.value === 0; });
+  syncVol();
+
+  // ---------------------------------------------------------------- velocidad
+  const setRate = (r) => { rateNow = r; vid.defaultPlaybackRate = r; vid.playbackRate = r; };
+  vid.addEventListener("ratechange", () => { pcb("speed").textContent = `${vid.playbackRate}x`; });
+  setRate(rateNow);
+  pcb("speed").textContent = `${rateNow}x`;
+  const stepRate = (d) => setRate(RATES[Math.min(RATES.length - 1, Math.max(0, RATES.indexOf(rateNow) + d))] ?? 1);
+
+  // ------------------------------------------------------------------- menús
+  let menuKind = null;
+  const closeMenu = () => { menu.hidden = true; menuKind = null; $$(".pc-b.open", pc).forEach((b) => b.classList.remove("open")); };
+  const openMenu = (kind, html) => {
+    if (menuKind === kind) { closeMenu(); return; }
+    closeMenu();
+    menu.innerHTML = html;
+    menu.style.maxHeight = `${Math.max(120, box.clientHeight - 76)}px`;   // que quepa en reproductores chicos
+    menu.hidden = false;
+    menuKind = kind;
+    pcb(kind)?.classList.add("open");
+    showUi();
+  };
+  const item = (attr, label, on) => `<button type="button" class="pc-item${on ? " on" : ""}" ${attr}><i class="bi bi-check2"></i>${esc(label)}</button>`;
+  const speedMenu = () => `<div class="pc-mh">${tr("pc.speed")}</div>` +
+    RATES.map((r) => item(`data-rate="${r}"`, r === 1 ? tr("pc.normal") : `${r}x`, r === vid.playbackRate)).join("");
+  const ccMenu = () => `<div class="pc-mh">${tr("pc.cc").replace(/\s*\(.\)$/, "")}</div>` + (tracks.length
+    ? item(`data-track="-1"`, tr("pc.cc_off"), !active) + tracks.map((t, i) => item(`data-track="${i}"`, trackLabel(t.info, i), active === t)).join("")
+    : `<p class="pc-note"><b>${tr("pc.cc_none")}</b>${tr("pc.cc_hint")}</p>`);
+  menu.addEventListener("click", (e) => {
+    const it = e.target.closest(".pc-item");
+    if (!it) return;
+    if (it.dataset.rate) setRate(+it.dataset.rate);
+    if (it.dataset.track) chooseTrack(tracks[+it.dataset.track] || null);
+    closeMenu();
+  });
+
+  // --------------------------------------------------------------- subtítulos
+  // Se dibujan aquí (no los dibuja el navegador) para que suban cuando aparecen los
+  // controles y para poder correrlos en el modo compatible, donde el video empieza en otro punto.
+  let tracks = [], active = null;
+  const renderCues = () => {
+    subsBox.textContent = "";
+    if (!active) return;
+    if (active.el.readyState === 1) { subsBox.innerHTML = `<span class="wait">${tr("pc.cc_loading")}</span>`; return; }
+    for (const c of active.el.track.activeCues || []) {
+      const line = document.createElement("span");
+      try { line.append(c.getCueAsHTML()); } catch { line.textContent = c.text; }
+      subsBox.append(line);
+    }
+  };
+  const shiftCues = () => {
+    const cues = active?.el.track.cues;
+    if (!cues) return;
+    const off = compat ? offset : 0;
+    for (const c of cues) {
+      if (c._s == null) { c._s = c.startTime; c._e = c.endTime; }
+      c.startTime = c._s - off;
+      c.endTime = c._e - off;
+    }
+  };
+  const syncCc = () => {
+    const b = pcb("cc");
+    b.innerHTML = `<i class="bi bi-badge-cc${active ? "-fill" : ""}"></i>`;
+    b.classList.toggle("dim", !tracks.length);
+    b.classList.toggle("on", !!active);
+    b.title = tracks.length ? tr("pc.cc") : tr("pc.cc_none");
+  };
+  const chooseTrack = (t) => {
+    for (const x of tracks) x.el.track.mode = "disabled";
+    active = t;
+    if (t) {
+      t.el.track.mode = "hidden";          // el navegador la carga y avisa, pero no la dibuja
+      store.set("vt.cc", t.info.lang || "on");
+      shiftCues();
+    } else {
+      store.set("vt.cc", "");
+    }
+    renderCues();
+    syncCc();
+  };
+  const toggleCc = () => {
+    if (active) { chooseTrack(null); return; }
+    if (!tracks.length) { openMenu("cc", ccMenu()); return; }
+    const want = String(store.get("vt.cc", "") || LANG);
+    chooseTrack(tracks.find((t) => t.info.lang === want) || tracks.find((t) => t.info.lang.slice(0, 2) === want.slice(0, 2)) || tracks[0]);
+  };
+  syncCc();
+  api(`api/videos/${v.id}/subs`).then((d) => {
+    if (tok !== token) return;
+    tracks = (d.subs || []).map((info, i) => {
+      const el = document.createElement("track");
+      el.kind = "subtitles";
+      el.label = trackLabel(info, i);
+      if (/^[a-z]{2,3}(-|$)/i.test(info.lang)) el.srclang = info.lang;
+      el.src = `subs/${v.id}/${info.key}.vtt`;
+      vid.append(el);
+      el.track.mode = "disabled";
+      const t = { info, el };
+      el.track.addEventListener("cuechange", () => { if (active === t) renderCues(); });
+      el.addEventListener("load", () => { if (active === t) { shiftCues(); renderCues(); } });
+      el.addEventListener("error", () => { if (active === t) { chooseTrack(null); toast(tr("pc.cc_error"), info.lang || "", true); } });
+      return t;
+    });
+    // si la última vez los dejaste prendidos, se prenden solos en el mismo idioma
+    const pref = String(store.get("vt.cc", "") || "");
+    if (pref && tracks.length) {
+      chooseTrack(tracks.find((t) => t.info.lang === pref) || tracks.find((t) => t.info.lang.slice(0, 2) === pref.slice(0, 2))
+        || (pref === "on" ? tracks[0] : null));
+    }
+    syncCc();
+  }).catch(() => {});
+  // pistas que el navegador saque por su cuenta del archivo: apagadas, para no verlas dos veces
+  vid.addEventListener("loadedmetadata", () => {
+    for (const tt of vid.textTracks) if (!tracks.some((t) => t.el.track === tt)) tt.mode = "disabled";
+  });
+
+  // ------------------------------------------------- pantalla completa e imagen en imagen
+  const fsEl = () => document.fullscreenElement || document.webkitFullscreenElement;
+  const toggleFs = () => {
+    if (fsEl()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    else if (box.requestFullscreen) box.requestFullscreen().catch(() => {});
+    else if (box.webkitRequestFullscreen) box.webkitRequestFullscreen();
+    else if (vid.webkitEnterFullscreen) vid.webkitEnterFullscreen();     // iPhone: el reproductor del sistema
+  };
+  const onFs = () => {
+    const on = fsEl() === box, b = pcb("fs");
+    box.classList.toggle("fs", on);
+    b.innerHTML = `<i class="bi bi-fullscreen${on ? "-exit" : ""}"></i>`;
+    b.title = tr(on ? "pc.fs_exit" : "pc.fs");
+  };
+  document.addEventListener("fullscreenchange", onFs);
+  document.addEventListener("webkitfullscreenchange", onFs);
+  const togglePip = () => {
+    (document.pictureInPictureElement ? document.exitPictureInPicture() : vid.requestPictureInPicture()).catch(() => {});
+  };
+
+  pc.addEventListener("click", (e) => {
+    // tras un clic con el mouse el botón suelta el foco, para que la barra espaciadora pause
+    if (e.detail) e.target.closest("button")?.blur();
+    const b = e.target.closest("[data-pc]");
+    if (!e.target.closest(".pc-menu") && !(b && (b.dataset.pc === "speed" || b.dataset.pc === "cc"))) closeMenu();
+    if (!b) return;
+    const k = b.dataset.pc;
+    if (k === "play") togglePlay();
+    else if (k === "mute") toggleMute();
+    else if (k === "speed") openMenu("speed", speedMenu());
+    else if (k === "cc") { if (tracks.length === 1) { closeMenu(); toggleCc(); } else openMenu("cc", ccMenu()); }
+    else if (k === "pip") togglePip();
+    else if (k === "fs") toggleFs();
+  });
+
+  // ------------------------------------------------------------ cargando…
+  let spinT;
+  vid.addEventListener("waiting", () => { clearTimeout(spinT); spinT = setTimeout(() => box.classList.add("wait"), 350); });
+  ["playing", "canplay", "seeked", "pause", "error", "emptied"].forEach((ev) =>
+    vid.addEventListener(ev, () => { clearTimeout(spinT); box.classList.remove("wait"); }));
+
+  // ------------------------------------------------ nativo / modo compatible
+  const markCompat = () => { btn.classList.toggle("on", compat); box.classList.toggle("compat", compat); };
+
+  async function startCompat(t, play = true) {
+    compat = true;
+    markCompat();
+    let start = t;
+    try { start = (await api(`api/videos/${v.id}/seekpoint?t=${t.toFixed(3)}`)).start; } catch { /* se usa t */ }
+    if (tok !== token) return;
+    offset = start;
+    vid.src = `media/${v.id}/compat?t=${start}`;
+    shiftCues();
+    paint();
+    if (play) vid.play().catch(() => {});
+  }
+  let reloads = 0;
+  function startNative(t, play = true) {
+    compat = false;
+    offset = 0;
+    markCompat();
+    shiftCues();
+    vid.src = `media/${v.id}${reloads ? `?r=${reloads}` : ""}`;
+    if (t > 0) vid.addEventListener("loadedmetadata", () => { try { vid.currentTime = t; } catch { /* nada */ } }, { once: true });
+    if (play) vid.play().catch(() => {});
+  }
+
+  vid.addEventListener("error", () => {
+    if (tok !== token || !vid.getAttribute("src")) return;
+    if (!compat) {
+      toast(tr("play.format"), tr("play.format_sub"), false, "bi-magic");
+      startCompat(resumeAt);
+    } else {
+      toast(tr("play.fail"), tr("play.fail_sub"), true);
+    }
+  });
+  vid.addEventListener("timeupdate", () => {
+    if (alive && Date.now() - lastSave > 4000) { lastSave = Date.now(); saveProgress(v.id, pos(), dur); }
+  });
+  // al salir del video se vacía el reproductor: lo que llegue después ya no cuenta como avance
+  vid.addEventListener("pause", () => { if (alive) saveProgress(v.id, pos(), dur); });
+  vid.addEventListener("ended", () => {
+    saveProgress(v.id, dur, dur);
+    if (next && store.get("vt.autonext", true)) location.hash = `#/v/${next.id}`;
+  });
+  btn.addEventListener("click", () => {
+    const t = pos();
+    compat ? startNative(t, !vid.paused) : startCompat(t, !vid.paused);
+  });
+
+  // Vigilante: si la reproducción se queda congelada unos segundos sin que la hayas
+  // pausado, vuelve a pedir el video justo donde iba (lo mismo que hacías a mano).
+  let lastT = -1, stuckSince = 0, recent = [];
+  const watchdog = setInterval(() => {
+    if (tok !== token || !vid.getAttribute("src")) return;
+    const t = vid.currentTime;
+    if (vid.paused || vid.ended || Math.abs(t - lastT) > 0.05) { lastT = t; stuckSince = 0; return; }
+    if (!stuckSince) { stuckSince = Date.now(); return; }
+    if (Date.now() - stuckSince < 6000) return;
+    stuckSince = 0;
+    const at = pos();
+    recent = recent.filter((x) => Date.now() - x < 120000);
+    recent.push(Date.now());
+    reloads++;
+    if (!compat && recent.length >= 3) {
+      toast(tr("play.stuck_many"), tr("play.stuck_many_sub"), false, "bi-magic");
+      startCompat(at);
+    } else {
+      toast(tr("play.stuck"), tr("play.stuck_sub", { t: fmtDur(at) }), false, "bi-arrow-repeat");
+      compat ? startCompat(at) : startNative(at);
+    }
+  }, 1000);
+  vid.addEventListener("pause", pumpThumbs);
+
+  // ------------------------------------------------------------------ teclado
+  // k / espacio: pausa · f: pantalla completa · m: silencio · c: subtítulos · t: modo cine
+  // ← →: 5 s · j l: 10 s · < >: velocidad · 0–9: saltar a 0 %–90 %
+  const keys = (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return false;
+    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (k === "Escape" && !menu.hidden) closeMenu();
+    else if (k === " " || k === "k") togglePlay();
+    else if (k === "f") toggleFs();
+    else if (k === "m") toggleMute();
+    else if (k === "c") toggleCc();
+    else if (k === "ArrowLeft" || k === "j") seekTo(pos() - (k === "j" ? 10 : 5));
+    else if (k === "ArrowRight" || k === "l") seekTo(pos() + (k === "l" ? 10 : 5));
+    else if (k === ">" || k === "<") stepRate(k === ">" ? 1 : -1);
+    else if (/^[0-9]$/.test(k) && dur) seekTo(dur * +k / 10);
+    else return false;
+    showUi();
+    return true;
+  };
+  current = { id: v.id, pos, keys };
+
+  const p = progress[v.id];
+  const resumeAt = p && dur && p[0] > 10 && p[0] < dur - 10 ? p[0] : 0;
+  if (resumeAt) toast(tr("play.resume", { t: fmtDur(resumeAt) }), tr("play.resume_sub"), false, "bi-skip-forward");
+  syncPlay();
+  paint();
+  v.native ? startNative(resumeAt) : startCompat(resumeAt);
+
+  cleanup = () => {
+    clearInterval(watchdog);
+    clearTimeout(uiTimer);
+    if (vid.currentTime) saveProgress(v.id, pos(), dur);
+    alive = false;
+    cancelAnimationFrame(raf);
+    document.removeEventListener("fullscreenchange", onFs);
+    document.removeEventListener("webkitfullscreenchange", onFs);
+    if (fsEl() === box) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    vid.pause();
+    vid.removeAttribute("src");
+    vid.load();
+    current = null;
+  };
+}
+
+// Actualiza título y miniatura de un video en todo lo que esté en pantalla
+function patchVideo(v) {
+  $$(`[data-title-id="${v.id}"]`).forEach((el) => { el.textContent = v.title; });
+  $$(`img[data-id="${v.id}"]`).forEach((img) => { img.dataset.src = thumbUrl(v); if (img.getAttribute("src")) img.src = thumbUrl(v); });
+  const vid = $("#player");
+  if (vid && current?.id === v.id) { vid.poster = thumbUrl(v); document.title = `${v.title} · ${NAME}`; }
+}
+
+// --------------------------------------------------------------- editor ---
+const KW = /\b(official|oficial|video|v[ií]deo|videoclip|lyrics?|letra|audio|hd|hq|uhd|4k|8k|\d{3,4}p|\d{2,3}\s?fps|remaster(?:ed)?|visuali[sz]er|mv|pv|m\/v|explicit|clean|uncensored|subtitulad[oa]|subs?)\b/i;
+function suggestTitle(s) {
+  let t = s.replace(/_+/g, " ");
+  t = t.replace(/\s*[([【「]([^)\]】」]*)[)\]】」]/g, (m, inner) => (KW.test(inner) ? " " : m));
+  t = t.replace(/\s*[|｜]\s*[^|｜]*$/, (m) => (KW.test(m) ? "" : m));
+  t = t.replace(/\s+(official\s+(music\s+)?video|music\s+video|video\s+oficial|lyric\s+video|official\s+audio)\s*$/i, "");
+  t = t.replace(/\s{2,}/g, " ").replace(/^[\s\-–—.]+|[\s\-–—.]+$/g, "");
+  return t || s;
+}
+
+function closeModal() {
+  modal.classList.add("d-none");
+  modal.innerHTML = "";
+  document.body.classList.remove("locked");
+}
+
+async function openEditor(id) {
+  let v;
+  try { v = (await api(`api/videos/${id}`)).video; } catch (err) { toast(tr("ed.open_fail"), err.message, true); return; }
+  const live = current && current.id === id ? current : null;
+  const dur = v.duration || 0, fps = v.fps || 30, step = 1 / fps;
+  let mode = v.thumb_mode;
+  let t = v.thumb_time ?? (live ? live.pos() : dur * 0.2);
+  let hasUpload = v.thumb_mode === "custom", uploadVer = 0, stripDone = false;
+  const can = { auto: v.has_video, time: v.has_video, cover: v.cover, custom: true };
+  if (!can[mode]) mode = v.cover ? "cover" : "custom";
+
+  const chip = (k, label) => `<input type="radio" name="tmode" id="tm-${k}" value="${k}" ${mode === k ? "checked" : ""} ${can[k] ? "" : "disabled"}>
+    <label class="chip" for="tm-${k}">${label}</label>`;
+
+  modal.innerHTML = `<form class="editor" id="editor" autocomplete="off">
+    <div class="ed-head">
+      <div><h3>${tr("ed.title")}</h3><p>${esc(v.name)}</p></div>
+      <button type="button" class="icon-btn" data-close title="${tr("close")}"><i class="bi bi-x-lg"></i></button>
+    </div>
+
+    <label class="lab" for="ed-title">${tr("ed.label_title")}</label>
+    <div class="line-input">
+      <input id="ed-title" maxlength="300" value="${esc(v.title)}" placeholder="${esc(v.original)}">
+      <button type="button" class="txt-btn" id="ed-clean" title="${tr("ed.clean_tip")}">${tr("ed.clean")}</button>
+      <button type="button" class="txt-btn" id="ed-orig" title="${tr("ed.orig_tip")}">${tr("ed.orig")}</button>
+    </div>
+
+    <span class="lab">${tr("ed.label_thumb")}</span>
+    <div class="chips">
+      ${chip("auto", tr("ed.auto"))}
+      ${chip("time", tr("ed.time"))}
+      ${chip("cover", tr("ed.cover"))}
+      ${chip("custom", tr("ed.custom"))}
+    </div>
+
+    <div class="ed-grid">
+      <div class="ed-preview" id="ed-box"><img id="ed-img" alt=""><div class="spinner"></div>
+        ${dur ? `<span class="dur">${fmtDur(dur)}</span>` : ""}</div>
+      <div class="ed-side">
+        <div data-pane="auto"><p class="ed-note">${tr("ed.auto_note")}</p></div>
+        <div data-pane="cover"><p class="ed-note">${tr("ed.cover_note")}</p></div>
+        <div data-pane="custom">
+          <label class="drop" id="ed-drop"><i class="bi bi-image"></i>
+            <b>${tr("ed.drop")}</b><small>${tr("ed.drop_sub")}</small>
+            <input type="file" id="ed-file" accept="image/*"></label>
+        </div>
+        <div data-pane="time">
+          <div class="ed-time"><output id="ed-t">${fmtClock(t)}</output><small>${tr("ed.of", { d: fmtDur(dur) })}</small></div>
+          <input type="range" id="ed-range" min="0" max="${dur}" step="${step.toFixed(4)}" value="${t}" aria-label="${tr("ed.range")}" style="width:100%">
+          <div class="steps">
+            <button type="button" class="chip plain" data-step="-1">« 1 s</button>
+            <button type="button" class="chip plain" data-step="${-step}" title="${tr("ed.frame_prev_tip")}">${tr("ed.frame_prev")}</button>
+            <button type="button" class="chip plain" data-step="${step}" title="${tr("ed.frame_next_tip")}">${tr("ed.frame_next")}</button>
+            <button type="button" class="chip plain" data-step="1">1 s »</button>
+          </div>
+          ${live ? `<button type="button" class="chip" id="ed-live">${tr("ed.live")}</button>` : ""}
+        </div>
+      </div>
+    </div>
+    <div data-pane="time"><div class="strip" id="ed-strip"></div></div>
+
+    <div class="actions">
+      <button type="button" class="txt-btn left" id="ed-reset" title="${tr("ed.reset_tip")}">${tr("ed.reset")}</button>
+      <button type="button" class="txt-btn" data-close>${tr("ed.cancel")}</button>
+      <button type="submit" class="btn" id="ed-save">${tr("ed.save")}</button>
+    </div>
+  </form>`;
+  modal.classList.remove("d-none");
+  document.body.classList.add("locked");
+
+  const box = $("#ed-box"), img = $("#ed-img"), range = $("#ed-range"), title = $("#ed-title");
+
+  const previewUrl = () => {
+    if (mode === "time") return `api/videos/${id}/frame?t=${t.toFixed(3)}&w=640`;
+    if (mode === "custom") return hasUpload ? `api/videos/${id}/thumbnail?mode=custom&u=${uploadVer}` : null;
+    return `api/videos/${id}/thumbnail?mode=${mode}`;
+  };
+  let pTimer = null;
+  function preview(now = false) {
+    clearTimeout(pTimer);
+    pTimer = setTimeout(() => {
+      const url = previewUrl() || thumbUrl(v);
+      if (img.dataset.url === url) return;
+      img.dataset.url = url;
+      box.classList.add("loading");
+      const pre = new Image();
+      pre.onload = () => { if (img.dataset.url === url) { img.src = url; box.classList.remove("loading"); } };
+      pre.onerror = () => box.classList.remove("loading");
+      pre.src = url;
+    }, now ? 0 : 160);
+  }
+  function setT(val, now = false) {
+    t = Math.max(0, Math.min(dur || val, val));
+    range.value = t;
+    $("#ed-t").textContent = fmtClock(t);
+    $$("#ed-strip button").forEach((b) => b.classList.toggle("sel", Math.abs(+b.dataset.t - t) < 0.05));
+    preview(now);
+  }
+  function buildStrip() {
+    if (stripDone || !dur) return;
+    stripDone = true;
+    const n = 12;
+    $("#ed-strip").innerHTML = Array.from({ length: n }, (_, i) => {
+      const tt = Math.round(((i + 0.5) * dur / n) * 1000) / 1000;
+      return `<button type="button" data-t="${tt}" title="${fmtDur(tt)}"><img data-src="api/videos/${id}/frame?t=${tt.toFixed(3)}&w=256" alt=""><span>${fmtDur(tt)}</span></button>`;
+    }).join("");
+  }
+  function setMode(m) {
+    mode = m;
+    $$("[data-pane]", modal).forEach((p) => { p.style.display = p.dataset.pane === m ? "" : "none"; });
+    if (m === "time") buildStrip();
+    preview(true);
+  }
+  async function upload(file) {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) { toast(tr("ed.not_image"), file.name, true); return; }
+    const fd = new FormData();
+    fd.append("image", file);
+    box.classList.add("loading");
+    try {
+      await api(`api/videos/${id}/upload`, { method: "POST", body: fd });
+      hasUpload = true;
+      uploadVer++;
+      $("#tm-custom").checked = true;
+      setMode("custom");
+    } catch (err) {
+      box.classList.remove("loading");
+      toast(tr("ed.upload_fail"), err.message, true);
+    }
+  }
+
+  $$("input[name=tmode]", modal).forEach((r) => r.addEventListener("change", () => setMode(r.value)));
+  range.addEventListener("input", () => setT(+range.value));
+  $$("[data-step]", modal).forEach((b) => b.addEventListener("click", () => setT(t + +b.dataset.step)));
+  $("#ed-strip").addEventListener("click", (e) => { const b = e.target.closest("button[data-t]"); if (b) setT(+b.dataset.t, true); });
+  $("#ed-live")?.addEventListener("click", () => setT(live.pos(), true));
+  $("#ed-clean").addEventListener("click", () => { title.value = suggestTitle(title.value || v.original); title.focus(); });
+  $("#ed-orig").addEventListener("click", () => { title.value = v.original; title.focus(); });
+  $("#ed-file").addEventListener("change", (e) => upload(e.target.files[0]));
+  const drop = $("#ed-drop");
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files[0]); });
+
+  async function save(body) {
+    const btn = $("#ed-save");
+    btn.disabled = true;
+    try {
+      const r = await api(`api/videos/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      closeModal();
+      patchVideo(r.video);
+      toast(tr("ed.saved"), r.video.title);
+      if (!current) refreshView?.();
+    } catch (err) {
+      btn.disabled = false;
+      toast(tr("ed.save_fail"), err.message, true);
+    }
+  }
+  $("#editor").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (mode === "custom" && !hasUpload) { toast(tr("ed.missing"), tr("ed.missing_sub"), true); return; }
+    const tv = title.value.trim();
+    const body = { title: tv === v.original ? "" : tv, thumb_mode: mode };
+    if (mode === "time") body.thumb_time = t;
+    save(body);
+  });
+  $("#ed-reset").addEventListener("click", () => {
+    if (confirm(tr("ed.reset_confirm"))) {
+      save({ title: "", thumb_mode: v.cover ? "cover" : "auto" });
+    }
+  });
+
+  setT(t);
+  setMode(mode);
+  title.focus();
+  title.select();
+}
+
+modal.addEventListener("click", (e) => { if (e.target === modal || e.target.closest("[data-close]")) closeModal(); });
+
+// -------------------------------------------------------------- ajustes ---
+// Cambia la imagen de fondo de la página al momento, sin recargar.
+function applyFondo(url) {
+  const art = $(".bgart");
+  art.style.backgroundImage = url ? `url("${url}")` : "";
+  document.body.classList.toggle("has-bg", !!url);
+}
+
+async function openSettings() {
+  let st, fd;
+  try { [st, fd] = await Promise.all([api("api/settings"), api("api/fondo")]); }
+  catch (err) { toast(tr("st.open_fail"), err.message, true); return; }
+  let cur = "", shown = "";
+  modal.innerHTML = `<form class="editor settings" id="st-form" autocomplete="off">
+    <div class="ed-head">
+      <div><h3>${tr("st.title")}</h3><p>${tr("st.sub")}</p></div>
+      <button type="button" class="icon-btn" data-close title="${tr("close")}"><i class="bi bi-x-lg"></i></button>
+    </div>
+
+    <label class="lab" for="st-path">${tr("st.folder")}</label>
+    <p class="ed-note" id="st-now"></p>
+    <div class="line-input">
+      <input id="st-path" placeholder="${esc(tr("st.path_ph"))}" spellcheck="false">
+      <button type="submit" class="txt-btn" title="${tr("st.go_tip")}">${tr("st.go")}</button>
+    </div>
+    <div class="picker" id="st-list"></div>
+    <div class="actions">
+      <span class="left st-info" id="st-info"></span>
+      <button type="button" class="btn" id="st-use">${tr("st.use")}</button>
+    </div>
+
+    <span class="lab">${tr("bg.label")}</span>
+    <div class="bg-row">
+      <div class="bg-prev" id="bg-prev"><span class="bg-tag" id="bg-tag"></span></div>
+      <div class="bg-side">
+        <label class="drop" id="bg-drop"><i class="bi bi-image"></i>
+          <b>${tr("bg.drop")}</b><small>${tr("bg.drop_sub", { mb: fd.max_mb })}</small>
+          <input type="file" id="bg-file" accept="image/jpeg,image/png,image/webp,image/gif,image/bmp"></label>
+        <div class="chips bg-chips">
+          <button type="button" class="chip" id="bg-flat" title="${tr("bg.flat_tip")}">${tr("bg.flat")}</button>
+          <button type="button" class="chip plain" id="bg-reset" title="${tr("bg.reset_tip")}"><i class="bi bi-x-circle"></i> ${tr("bg.reset")}</button>
+        </div>
+      </div>
+    </div>
+    <p class="ed-note bg-msg" id="bg-msg"></p>
+
+    <span class="lab">${tr("st.progress")}</span>
+    <div class="st-row">
+      <p class="ed-note" id="st-prog"></p>
+      <button type="button" class="chip" id="st-clear"><i class="bi bi-eraser"></i> ${tr("st.progress_clear")}</button>
+    </div>
+  </form>`;
+  modal.classList.remove("d-none");
+  document.body.classList.add("locked");
+
+  const list = $("#st-list"), input = $("#st-path"), use = $("#st-use");
+  $("#st-now").innerHTML = st.library
+    ? `${tr("st.now")} <b>${esc(st.library)}</b>${st.ok ? "" : ` · <em>${tr("st.missing")}</em>`}`
+    : tr("st.none");
+  const progText = () => {
+    const n = progressCount();
+    $("#st-prog").textContent = n ? tn("st.progress_n", n) : tr("st.progress_none");
+    $("#st-clear").disabled = !n;
+  };
+  progText();
+
+  async function go(path) {
+    list.classList.add("loading");
+    let d;
+    try { d = await api(`api/fs?path=${encodeURIComponent(path)}`); } catch (err) {
+      list.classList.remove("loading");
+      toast(tr("st.dir_fail"), err.message, true);
+      return;
+    }
+    list.classList.remove("loading");
+    cur = d.path;
+    shown = d.display;
+    input.value = d.display;
+    const rows = [];
+    if (d.parent !== null) rows.push(`<button type="button" class="pick up" data-path="${esc(d.parent)}"><i class="bi bi-arrow-90deg-up"></i> ${tr("st.up")}</button>`);
+    rows.push(...d.dirs.map((x) => `<button type="button" class="pick" data-path="${esc(x.path)}">
+      <i class="bi ${d.root ? "bi-device-hdd" : "bi-folder2"}"></i><span>${esc(x.name)}</span></button>`));
+    if (!d.dirs.length) rows.push(`<p class="ed-note">${tr("st.no_dirs")}</p>`);
+    list.innerHTML = rows.join("");
+    list.scrollTop = 0;
+    $("#st-info").textContent = d.root ? tr("st.pick_drive") : d.current ? tr("st.is_current")
+      : d.videos ? tr("st.here", { videos: tn("n_videos", d.videos) }) : tr("st.none_here");
+    use.disabled = d.root;
+  }
+
+  list.addEventListener("click", (e) => { const b = e.target.closest("[data-path]"); if (b) go(b.dataset.path); });
+  $("#st-form").addEventListener("submit", (e) => { e.preventDefault(); if (input.value.trim()) go(input.value.trim()); });
+  use.addEventListener("click", async () => {
+    const typed = input.value.trim();
+    use.disabled = true;
+    try {
+      const r = await api("api/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ library: typed && typed !== shown ? typed : cur }) });
+      closeModal();
+      toast(tr("st.ready"), tr("st.ready_sub", { path: r.library }), false, "bi-folder-check");
+      stats();
+      location.hash === "#/" || location.hash === "" ? route() : (location.hash = "#/");
+    } catch (err) {
+      use.disabled = false;
+      toast(tr("st.use_fail"), err.message, true);
+    }
+  });
+  $("#st-clear").addEventListener("click", () => { if (clearProgress()) progText(); });
+
+  // ------------------------------------------------------------- fondo
+  const bgMsg = (txt, bad = false) => { const el = $("#bg-msg"); el.innerHTML = txt; el.classList.toggle("bad", bad); };
+  const swatch = (c) => `<span class="swatch" style="background:${esc(c)}"></span>${esc(c)}`;
+  function showFondo(f) {
+    fd = f;
+    applyFondo(f.url);
+    $("#bg-prev").style.backgroundImage = f.url ? `url("${f.url}")` : "none";
+    $("#bg-tag").textContent = f.custom ? tr("bg.tag_custom") : tr("bg.tag_none");
+    const flat = $("#bg-flat");
+    flat.classList.toggle("d-none", !(f.custom && f.color));
+    flat.classList.toggle("on", f.quitar);
+    $("#bg-reset").classList.toggle("d-none", !f.custom);
+  }
+  async function uploadFondo(file) {
+    if (!file) return;
+    if (file.type && !/^image\//.test(file.type)) { bgMsg(tr("bg.not_image"), true); return; }
+    if (file.size > fd.max_mb * 1024 * 1024) { bgMsg(tr("bg.too_big", { size: fmtBytes(file.size).toLowerCase(), mb: fd.max_mb }), true); return; }
+    const form = new FormData();
+    form.append("imagen", file);
+    const drop = $("#bg-drop");
+    drop.classList.add("busy");
+    bgMsg(`<i class="bi bi-arrow-repeat spin"></i> ${tr("bg.uploading")}`);
+    try {
+      const f = await api("api/fondo", { method: "POST", body: form });
+      showFondo(f);
+      bgMsg(f.color
+        ? tr("bg.done_flat", { swatch: swatch(f.color) })
+        : tr("bg.done"));
+    } catch (err) {
+      bgMsg(esc(err.message), true);
+    } finally {
+      drop.classList.remove("busy");
+      $("#bg-file").value = "";
+    }
+  }
+  const drop = $("#bg-drop");
+  $("#bg-file").addEventListener("change", (e) => uploadFondo(e.target.files[0]));
+  ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+  drop.addEventListener("drop", (e) => uploadFondo(e.dataTransfer.files[0]));
+  $("#bg-flat").addEventListener("click", async () => {
+    try {
+      const f = await api("api/fondo", { method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ quitar: !fd.quitar }) });
+      showFondo(f);
+      bgMsg(f.quitar ? tr("bg.flat_on", { swatch: swatch(f.color) }) : tr("bg.flat_off"));
+    } catch (err) { bgMsg(esc(err.message), true); }
+  });
+  $("#bg-reset").addEventListener("click", async () => {
+    if (!confirm(tr("bg.confirm"))) return;
+    try {
+      showFondo(await api("api/fondo", { method: "DELETE" }));
+      bgMsg(tr("bg.removed"));
+    } catch (err) { bgMsg(esc(err.message), true); }
+  });
+  showFondo(fd);
+
+  go(st.library_host && st.ok ? st.library_host : "");
+}
+
+// --------------------------------------------------------------- global ---
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-settings]")) { e.preventDefault(); openSettings(); return; }
+  if (e.target.closest("[data-cine]")) { e.preventDefault(); toggleCine(); return; }
+  if (e.target.closest("[data-clear-progress]")) { e.preventDefault(); clearProgress(); return; }
+  const b = e.target.closest("[data-edit]");
+  if (!b) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openEditor(b.dataset.edit);
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !modal.classList.contains("d-none")) { closeModal(); return; }
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
+  if (e.key === "/" && !typing && modal.classList.contains("d-none")) { e.preventDefault(); $("#q").focus(); $("#q").select(); }
+  if ((e.key === "t" || e.key === "T") && !typing && !e.ctrlKey && !e.metaKey && !e.altKey && modal.classList.contains("d-none")) { toggleCine(); return; }
+  // atajos del reproductor (espacio sobre un botón o enlace lo sigue activando a él)
+  if (current?.keys && !typing && modal.classList.contains("d-none")
+      && !(e.key === " " && /^(BUTTON|A)$/.test(document.activeElement?.tagName))
+      && current.keys(e)) e.preventDefault();
+});
+
+let qTimer = null;
+function goSearch(q, replace) {
+  q = q.trim();
+  const target = q ? `#/s/${encodeURIComponent(q)}` : "#/";
+  if (location.hash === target) return;
+  replace ? location.replace(target) : (location.hash = target);
+}
+$("#search").addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(qTimer); goSearch($("#q").value, false); });
+$("#q").addEventListener("input", () => {
+  clearTimeout(qTimer);
+  qTimer = setTimeout(() => {
+    const q = $("#q").value;
+    if (q.trim().length >= 2) goSearch(q, location.hash.startsWith("#/s/"));
+    else if (!q.trim() && location.hash.startsWith("#/s/")) goSearch("", true);
+  }, 350);
+});
+
+$("#rescan").addEventListener("click", async () => {
+  try { await api("api/rescan", { method: "POST" }); } catch { /* se reintenta solo */ }
+  toast(tr("rescan.title"), tr("rescan.sub"), false, "bi-arrow-repeat");
+  setTimeout(() => { refreshView?.(); stats(); }, 2500);
+});
+
+function setTheme(t) {
+  document.documentElement.dataset.theme = t;
+  store.set("vt.theme", t);
+  $("#theme i").className = t === "dark" ? "bi bi-sun" : "bi bi-moon";
+}
+$("#lang").addEventListener("click", () => setLang(LANG === "es" ? "en" : "es"));
+$("#theme").addEventListener("click", () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+setTheme(document.documentElement.dataset.theme || "light");
+
+let statsTimer = null;
+async function stats() {
+  clearTimeout(statsTimer);
+  let s = null;
+  try { s = await api("api/stats"); } catch { /* reintenta */ }
+  if (s) {
+    $("#stats").textContent = s.root_ok
+      ? `${tn("n_videos", s.videos)} / ${fmtBytes(s.bytes).toLowerCase()}`
+      : s.configured ? tr("stats.missing") : tr("stats.none");
+    const busy = s.pending > 0 || (!s.ready && s.scanning);
+    const chip = $("#indexing");
+    chip.classList.toggle("d-none", !busy);
+    chip.querySelector("span").textContent = s.pending ? tr("stats.analyzing", { n: s.pending }) : tr("stats.scanning");
+  }
+  statsTimer = setTimeout(stats, s && (s.pending || !s.ready) ? 2500 : 20000);
+}
+
+function route() {
+  token++;
+  if (cleanup) { try { cleanup(); } catch { /* nada */ } }
+  cleanup = null;
+  refreshView = null;
+  current = null;
+  closeModal();
+  window.scrollTo(0, 0);
+  const h = location.hash.replace(/^#\/?/, "");
+  let [kind, ...rest] = h.split("/");
+  if (kind === "buscar") kind = "s";
+  const arg = rest.map((p) => { try { return decodeURIComponent(p); } catch { return p; } }).join("/");
+  if (kind !== "s") $("#q").value = "";
+  view.classList.toggle("wide", kind === "v");
+  if (kind === "v" && arg) return showWatch(arg, token);
+  if (kind === "s" && arg) return showSearch(arg, token);
+  if (kind === "f" && arg) return showBrowse(arg, token);
+  return showBrowse("", token);
+}
+window.addEventListener("hashchange", route);
+route();
+stats();

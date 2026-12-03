@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="{{ lang }}" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ library_name }}</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3CradialGradient id='g' cx='.35' cy='.3' r='.8'%3E%3Cstop offset='0' stop-color='%23e9787c'/%3E%3Cstop offset='.55' stop-color='%23b8323a'/%3E%3Cstop offset='1' stop-color='%235c1018'/%3E%3C/radialGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='26' fill='url(%23g)'/%3E%3Cellipse cx='25' cy='19' rx='13' ry='7' fill='white' opacity='.45'/%3E%3Cpath d='M27 22v20l16-10z' fill='%23fff7ee'/%3E%3C/svg%3E">
+  <script>
+    // tema guardado (claro por defecto); va antes del CSS para que no parpadee
+    try { const t = localStorage.getItem("vt.theme"); if (t) document.documentElement.dataset.theme = JSON.parse(t); } catch {}
+  </script>
+  <!-- Todo local: la interfaz abre aunque no haya internet -->
+  <link href="static/vendor/fonts/fonts.css" rel="stylesheet">
+  <link href="static/vendor/bootstrap-icons/bootstrap-icons.min.css" rel="stylesheet">
+  <link href="static/style.css" rel="stylesheet">
+</head>
+<body{% if bg %} class="has-bg"{% endif %}>
+
+<!-- la imagen de fondo que subes en ajustes, deslavada para que resalten los videos -->
+<div class="bgart" aria-hidden="true"{% if bg %} style="background-image: url('{{ bg }}')"{% endif %}></div>
+
+<header class="top">
+  <div class="top-in">
+    <a class="brand" href="#/" title="{{ t('home_title') }}">
+      <svg class="orb" viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <radialGradient id="orb-g" cx=".35" cy=".3" r=".8">
+            <stop offset="0" class="o1"/><stop offset=".55" class="o2"/><stop offset="1" class="o3"/>
+          </radialGradient>
+          <linearGradient id="orb-ring" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" class="r0"/><stop offset=".5" class="r1"/><stop offset="1" class="r0"/>
+          </linearGradient>
+          <clipPath id="orb-front"><rect x="0" y="34" width="64" height="30"/></clipPath>
+        </defs>
+        <!-- órbita: la mitad de atrás va antes de la esfera y la de enfrente después -->
+        <g transform="rotate(-18 32 34)"><ellipse cx="32" cy="34" rx="30" ry="8.5" fill="none" stroke="url(#orb-ring)" stroke-width="2.2"/></g>
+        <circle cx="32" cy="32" r="21" fill="url(#orb-g)"/>
+        <ellipse cx="26" cy="21" rx="11" ry="6" fill="#fff" opacity=".45"/>
+        <path d="M28 23v18l15-9z" fill="#fff7ee"/>
+        <g transform="rotate(-18 32 34)" clip-path="url(#orb-front)"><ellipse cx="32" cy="34" rx="30" ry="8.5" fill="none" stroke="url(#orb-ring)" stroke-width="2.2"/></g>
+      </svg>
+      {% set parts = library_name.split(' ', 1) %}
+      <span class="wordmark">{% if parts|length == 2 %}<small>{{ parts[0] }}</small>{% set w = parts[1] %}{% else %}{% set w = library_name %}{% endif %}{% if w|length > 5 %}<span class="lt">{{ w[:-4] }}</span><b>{{ w[-4:] }}</b>{% else %}<b>{{ w }}</b>{% endif %}</span>
+    </a>
+
+    <form class="search" id="search" role="search" autocomplete="off">
+      <i class="bi bi-search"></i>
+      <input id="q" type="search" placeholder="{{ t('search_ph') }}" aria-label="{{ t('search') }}">
+      <kbd>/</kbd>
+    </form>
+
+    <div class="top-actions">
+      <span id="indexing" class="busy d-none"><i class="bi bi-arrow-repeat spin"></i><span></span></span>
+      <span id="stats" class="stats"></span>
+      <button type="button" class="lang-btn" id="lang" title="{{ t('lang_btn') }}" aria-label="{{ t('lang_btn') }}">
+        <span{% if lang == 'es' %} class="on"{% endif %}>es</span><i>·</i><span{% if lang == 'en' %} class="on"{% endif %}>en</span>
+      </button>
+      <button type="button" class="icon-btn" data-settings title="{{ t('settings_btn') }}"><i class="bi bi-sliders2"></i></button>
+      <button type="button" class="icon-btn" id="theme" title="{{ t('theme_btn') }}"><i class="bi bi-moon"></i></button>
+      <button type="button" class="icon-btn" id="rescan" title="{{ t('rescan_btn') }}"><i class="bi bi-arrow-clockwise"></i></button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap" id="view" aria-live="polite"></main>
+
+<div id="modal" class="modal-back d-none" role="dialog" aria-modal="true"></div>
+<div id="toasts" aria-live="polite"></div>
+
+<script>window.LIBRARY_NAME = {{ library_name|tojson }}; window.I18N = {{ i18n|tojson }};</script>
+<script src="static/app.js"></script>
+</body>
+</html>
