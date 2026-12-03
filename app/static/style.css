@@ -350,12 +350,22 @@ input[type=range] { accent-color: var(--accent); }
   text-align: center; pointer-events: none; transition: bottom .2s;
 }
 .player.ui .psubs { bottom: 78px; }
+/* el tamaño sigue al reproductor (normal, cine, pantalla completa) y se multiplica por --cc,
+   que eliges en el menú de subtítulos; el renglón llega a ~30 em antes de partirse */
+.player { container-type: inline-size; }
 .psubs span {
-  padding: .06em .45em; border-radius: 4px; background: rgba(8, 8, 8, .76); color: #fff; white-space: pre-line;
-  font: 600 clamp(15px, 2vw, 28px)/1.35 var(--text); -webkit-box-decoration-break: clone; box-decoration-break: clone;
+  max-width: min(100%, 30em); padding: .06em .45em; border-radius: 4px; background: rgba(8, 8, 8, .76); color: #fff;
+  white-space: pre-line; font: 600 calc(clamp(15px, 2vw, 28px) * var(--cc, 1))/1.35 var(--text);
+  font-size: calc(clamp(14px, 2.5cqw, 40px) * var(--cc, 1)); -webkit-box-decoration-break: clone; box-decoration-break: clone;
 }
 .psubs .wait { font-size: 13px; font-style: italic; font-weight: 400; opacity: .85; }
-.player.fs .psubs span { font-size: clamp(20px, 2.5vw, 44px); }
+.pc-sizes { display: flex; gap: 4px; padding: 2px 12px 10px; }
+.pc-size {
+  flex: 1; min-width: 44px; padding: 6px 0; border: 1px solid rgba(255, 255, 255, .18); border-radius: 8px; cursor: pointer;
+  background: none; color: #fff; font: 700 12px var(--text); font-variant-numeric: tabular-nums;
+}
+.pc-size:hover { background: rgba(255, 255, 255, .1); }
+.pc-size.on { border-color: #fff; background: #fff; color: #141214; }
 
 .pspin { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; font-size: 44px; color: rgba(255, 255, 255, .85); opacity: 0; pointer-events: none; transition: opacity .2s; }
 .player.wait .pspin { opacity: 1; }
@@ -562,6 +572,11 @@ input[type=range] { accent-color: var(--accent); }
   .pc-time { margin-left: 4px; font-size: 12px; }
   .pc-rate { min-width: 36px; padding: 0 6px; font-size: 12.5px; }
   .player.ui .psubs { bottom: 62px; }
+  .pc-menu { bottom: 46px; right: 8px; min-width: 180px; padding: 4px 0; }
+  .pc-mh { padding: 6px 14px 3px; }
+  .pc-item { padding: 6px 14px 6px 10px; }
+  .pc-sizes { padding: 2px 10px 8px; }
+  .pc-size { padding: 4px 0; min-width: 38px; }
   .player { border-radius: 10px; }
   .specs { grid-template-columns: 1fr; }
   .mini { grid-template-columns: 120px minmax(0, 1fr); }

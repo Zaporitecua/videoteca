@@ -486,6 +486,7 @@ function miniCard(s, now) {
 // Controles propios (como YouTube) en vez de los del navegador: así subtítulos, velocidad,
 // modo cine y pantalla completa siempre están a la vista, iguales en Chrome, Edge y Firefox.
 const RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const CC_SIZES = [0.75, 1, 1.25, 1.5, 2];     // tamaño de los subtítulos (se recuerda en el navegador)
 let rateNow = 1;            // la velocidad se conserva de un video al siguiente (hasta recargar)
 
 function playerHtml(v, next) {
@@ -650,7 +651,7 @@ function setupPlayer(v, next, tok) {
     if (menuKind === kind) { closeMenu(); return; }
     closeMenu();
     menu.innerHTML = html;
-    menu.style.maxHeight = `${Math.max(120, box.clientHeight - 76)}px`;   // que quepa en reproductores chicos
+    menu.style.maxHeight = `${Math.max(110, box.clientHeight - parseFloat(getComputedStyle(menu).bottom) - 10)}px`;   // que quepa en reproductores chicos
     menu.hidden = false;
     menuKind = kind;
     pcb(kind)?.classList.add("open");
@@ -661,8 +662,12 @@ function setupPlayer(v, next, tok) {
     RATES.map((r) => item(`data-rate="${r}"`, r === 1 ? tr("pc.normal") : `${r}x`, r === vid.playbackRate)).join("");
   const ccMenu = () => `<div class="pc-mh">${tr("pc.cc").replace(/\s*\(.\)$/, "")}</div>` + (tracks.length
     ? item(`data-track="-1"`, tr("pc.cc_off"), !active) + tracks.map((t, i) => item(`data-track="${i}"`, trackLabel(t.info, i), active === t)).join("")
-    : `<p class="pc-note"><b>${tr("pc.cc_none")}</b>${tr("pc.cc_hint")}</p>`);
+    : `<p class="pc-note"><b>${tr("pc.cc_none")}</b>${tr("pc.cc_hint")}</p>`)
+    + (tracks.length ? `<div class="pc-mh">${tr("pc.cc_size")}</div><div class="pc-sizes">${CC_SIZES.map((z) =>
+      `<button type="button" class="pc-size${z === ccSize ? " on" : ""}" data-size="${z}">${Math.round(z * 100)}%</button>`).join("")}</div>` : "");
   menu.addEventListener("click", (e) => {
+    const sz = e.target.closest(".pc-size");
+    if (sz) { setCcSize(+sz.dataset.size); return; }      // el menú se queda abierto para ir viendo el cambio
     const it = e.target.closest(".pc-item");
     if (!it) return;
     if (it.dataset.rate) setRate(+it.dataset.rate);
@@ -674,7 +679,30 @@ function setupPlayer(v, next, tok) {
   // El navegador solo carga el archivo; cuáles se ven en cada momento lo decide esto, con la
   // posición real del video (en el modo compatible el video empieza en otro punto: pos() lo
   // corrige). Así también suben cuando aparecen los controles.
-  let tracks = [], active = null, cueList = [], maxDur = 0, shown = null;
+  let tracks = [], active = null, cueList = [], maxDur = 0, shown = null, sampleUntil = 0, sampleT;
+  let ccSize = CC_SIZES.includes(+store.get("vt.ccsize", 1)) ? +store.get("vt.ccsize", 1) : 1;
+  box.style.setProperty("--cc", ccSize);
+  // Al cambiar el tamaño se muestra un ejemplo un momento, si en ese instante no hay subtítulo.
+  const setCcSize = (z) => {
+    ccSize = z;
+    store.set("vt.ccsize", z);
+    box.style.setProperty("--cc", z);
+    $$(".pc-size", menu).forEach((b) => b.classList.toggle("on", +b.dataset.size === z));
+    if (subsBox.querySelector("span:not(.sample):not(.wait)")) return;
+    subsBox.innerHTML = `<span class="sample">${tr("pc.cc_sample", { n: Math.round(z * 100) })}</span>`;
+    shown = "sample";
+    sampleUntil = Date.now() + 1600;
+    clearTimeout(sampleT);
+    sampleT = setTimeout(() => { shown = null; renderCues(); }, 1650);
+  };
+  const stepCcSize = (d) => setCcSize(CC_SIZES[Math.min(CC_SIZES.length - 1, Math.max(0, CC_SIZES.indexOf(ccSize) + d))]);
+  // Los saltos de línea del archivo se juntan para que el texto corra a lo ancho y no quede
+  // "en sándwich"; solo se respetan los que empiezan un diálogo con guion (- Hola. / - Adiós.).
+  const flow = (node) => {
+    const w = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) n.data = n.data.replace(/[ \t]*\n(?![ \t]*[-–—])[ \t]*/g, " ");
+    return node;
+  };
   const loadCues = () => {
     const cl = active?.el.track.cues;
     cueList = cl ? Array.from(cl, (c) => ({ s: c.startTime, e: c.endTime, c })).sort((a, b) => a.s - b.s) : [];
@@ -693,13 +721,14 @@ function setupPlayer(v, next, tok) {
       key = act.map((x) => x.s).join(",");
     }
     if (key === shown) return;
+    if (!act.length && key !== "wait" && Date.now() < sampleUntil) return;   // dejar ver el ejemplo
     shown = key;
     subsBox.textContent = "";
     if (key === "wait") { subsBox.innerHTML = `<span class="wait">${tr("pc.cc_loading")}</span>`; return; }
     for (const x of act) {
       const line = document.createElement("span");
       try { line.append(x.c.getCueAsHTML()); } catch { line.textContent = x.c.text; }
-      subsBox.append(line);
+      subsBox.append(flow(line));
     }
   };
   ["timeupdate", "seeked", "loadedmetadata"].forEach((ev) => vid.addEventListener(ev, renderCues));
@@ -787,7 +816,7 @@ function setupPlayer(v, next, tok) {
     if (k === "play") togglePlay();
     else if (k === "mute") toggleMute();
     else if (k === "speed") openMenu("speed", speedMenu());
-    else if (k === "cc") { if (tracks.length === 1) { closeMenu(); toggleCc(); } else openMenu("cc", ccMenu()); }
+    else if (k === "cc") openMenu("cc", ccMenu());      // idioma y tamaño; la tecla c los prende y apaga directo
     else if (k === "pip") togglePip();
     else if (k === "fs") toggleFs();
   });
@@ -872,7 +901,7 @@ function setupPlayer(v, next, tok) {
 
   // ------------------------------------------------------------------ teclado
   // k / espacio: pausa · f: pantalla completa · m: silencio · c: subtítulos · t: modo cine
-  // ← →: 5 s · j l: 10 s · < >: velocidad · 0–9: saltar a 0 %–90 %
+  // ← →: 5 s · j l: 10 s · < >: velocidad · + -: tamaño de subtítulos · 0–9: saltar a 0 %–90 %
   const keys = (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return false;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -881,6 +910,7 @@ function setupPlayer(v, next, tok) {
     else if (k === "f") toggleFs();
     else if (k === "m") toggleMute();
     else if (k === "c") toggleCc();
+    else if (k === "+" || k === "=" || k === "-") stepCcSize(k === "-" ? -1 : 1);
     else if (k === "ArrowLeft" || k === "j") seekTo(pos() - (k === "j" ? 10 : 5));
     else if (k === "ArrowRight" || k === "l") seekTo(pos() + (k === "l" ? 10 : 5));
     else if (k === ">" || k === "<") stepRate(k === ">" ? 1 : -1);
