@@ -24,8 +24,8 @@ I like to *own* the things I watch: music videos, live sets, visual art that som
 - **Your title, your thumbnail. Optional.** If you change nothing, it uses the file name and an automatic thumbnail. If you want:
   - **Title:** whatever you like. *Clean up* strips things like `(Official Video)`, `[4K]` or underscores; *Original* brings back the file name.
   - **Thumbnail:** automatic, **an exact frame** (slider, frame by frame, a strip of 12 frames, or "use the player's current frame"), the **embedded cover** of the file (yt-dlp puts the original YouTube thumbnail there), or **your own image**. Everything is fitted to 16:9; vertical or 4:3 videos are padded with a blurred copy of the same frame.
-- **A player like YouTube's**, with its own controls so everything is always in sight: play, next, volume, **subtitles**, **playback speed** (0.25× to 2×), picture in picture, **theater mode** (full width, with the folder list below) and fullscreen. With keyboard shortcuts: `k` or space to pause, `←` `→` 5 s, `j` `l` 10 s, `f` fullscreen, `t` theater mode, `c` subtitles, `+` `-` subtitle size, `m` mute, `<` `>` speed.
-- **Subtitles** that come inside the file (MKV, MP4, WebM; yt-dlp's `--embed-subs`) or sit next to it with the same name, the way yt-dlp's `--write-subs` leaves them (`video.mp4` + `video.en.srt`). `.srt`, `.vtt` and `.ass` all work. Once you turn them on, the next videos turn them on in the same language. Their size goes from 75% to 200% (CC menu, or `+` `-`).
+- **A player like YouTube's**, with its own controls so everything is always in sight: play, next, volume, **subtitles**, **playback speed** (0.25× to 2×), picture in picture, **theater mode** (full width, with the folder list below) and fullscreen. With keyboard shortcuts: `k` or space to pause, `←` `→` 5 s, `j` `l` 10 s, `f` fullscreen, `t` theater mode, `c` subtitles, `+` `-` subtitle size, `m` mute, `<` `>` speed, `i` stats (dropped frames, buffer, mode; handy to find where a stutter comes from).
+- **Subtitles** that come inside the file (MKV, MP4, WebM; yt-dlp's `--embed-subs`) or sit next to it with the same name, the way yt-dlp's `--write-subs` leaves them (`video.mp4` + `video.en.srt`). `.srt`, `.vtt` and `.ass` all work (anime `.ass` files lose their vector drawings and repeated layers, and signs go on top). Once you turn them on, the next videos turn them on in the same language. Their size goes from 75% to 200% (CC menu, or `+` `-`).
 - **Picks up where you left off** (red bar on the thumbnail) and plays the **next** video in the folder when one ends. *Clear progress* removes every bar.
 - **Plays almost anything.** MP4, WebM and MKV with H.264, VP9 or AV1 play directly. Anything the browser can't handle (AVI, WMV, FLV, MPEG-4 Part 2, AC-3/DTS audio…) is converted on the fly with ffmpeg. If playback stalls, it resumes by itself a few seconds later.
 - **Your files are never touched.** Your drives are mounted read-only. Titles and thumbnails follow each video by a fingerprint of its content, so **renaming or moving a file keeps them**.
@@ -60,7 +60,7 @@ docker compose up -d --build
 
 Open **http://localhost:8080**, click **settings** (the sliders icon, top right) and choose the folder where your videos live: browse the drives or type the path the way Windows shows it (`C:\Users\you\Videos`). You can change it anytime without touching the server.
 
-The first build takes a couple of minutes because it installs ffmpeg; later builds take seconds. The first time it analyzes every video (duration, resolution, codecs) and generates thumbnails in the background; you can start watching right away. After that it only checks for changes every `SCAN_INTERVAL` seconds, or instantly with the ↻ button.
+The first build takes a couple of minutes because it installs ffmpeg; later builds take seconds. The first time it analyzes every video (duration, resolution, codecs) and generates thumbnails in the background; you can start watching right away. While a video is playing, that work waits until you pause so it doesn't take disk or CPU away from it. After that it only checks for changes every `SCAN_INTERVAL` seconds, or instantly with the ↻ button.
 
 **Outside WSL** (native Linux, macOS), `/mnt` isn't where your files are. Copy `.env.example` to `.env` and set `HOST_DIR` to what the app may see, for example `HOST_DIR=/home/you` or `HOST_DIR=/Users/you`. On SELinux hosts (Fedora, RHEL, Oracle Linux) use `:ro,z` on that volume.
 
@@ -101,7 +101,7 @@ Requests that change something (folder, titles, background) are only accepted wh
 
 ## Compatibility mode
 
-The browser plays MP4, WebM and MKV with H.264, VP9 or AV1 directly. For everything else, ffmpeg converts the video **on the fly** to fragmented MP4 (copying the video track when possible, so it's light) and the page shows its own seek bar. If a "native" video fails, it switches to this mode by itself; you can also turn it on with the *compatibility mode* button, which helps when a video shows up but has no sound.
+The browser plays MP4, WebM and MKV with H.264, VP9 or AV1 directly. For everything else, ffmpeg converts the video **on the fly** to fragmented MP4 (copying the video track when possible, so it's light) and the page shows its own seek bar. When the video track is copied it can only start on a keyframe, so a jump may begin a few seconds before the point you picked (time and subtitles stay exact). If a "native" video fails, it switches to this mode by itself; you can also turn it on with the *compatibility mode* button, which helps when a video shows up but has no sound.
 
 ## Background image
 
@@ -137,7 +137,7 @@ Notes:
 ## How it's built
 
 - **Backend:** Python 3.12 + Flask + gunicorn, on purpose with a single worker and several threads, because the index and the analysis queue live in one process. SQLite (WAL) stores the index, titles and thumbnail choices.
-- **Video:** ffprobe reads the metadata; ffmpeg makes the thumbnails, the frames for the editor, the on-the-fly conversion, the subtitles (to WebVTT) and the background image. Files are streamed with range requests in 1 MB chunks, and background thumbnail work steps aside while something is playing.
+- **Video:** ffprobe reads the metadata; ffmpeg makes the thumbnails, the frames for the editor, the on-the-fly conversion, the subtitles (to WebVTT) and the background image. Files are streamed with range requests in 1 MB chunks, and background analysis and thumbnails wait while something is playing (the player checks in every few seconds).
 - **Languages:** all UI text lives in `app/i18n.py`. To add a language, copy the `"en"` block (and its phrases), translate it and add its code to `LANGS` and `LOCALES`.
 - **Frontend:** HTML, CSS and JavaScript with no frameworks and no build step. Anton and Nunito Sans fonts plus Bootstrap Icons, all bundled with the project.
 - It works behind a reverse proxy on a sub-path, since every route on the page is relative. For smooth seeking, use `proxy_buffering off;` on the proxy.

@@ -39,6 +39,9 @@ COPY_A = {"aac", "mp3", "opus"}
 CHUNK = 256 * 1024
 FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
 LOW = ["nice", "-n", "15"]  # trabajo en segundo plano: no le quita CPU a la reproducción
+# Copiando el video, ffmpeg busca 3/23 s antes del -ss cuando el video trae cuadros B (casi
+# todo H.264). Con +0.16 s cae en el keyframe que está en t o justo antes, no en el anterior.
+COMPAT_NUDGE = 0.16
 
 
 def is_video_name(name):
@@ -170,6 +173,7 @@ class Library:
         self.full_done = False
         self.last_scan = 0.0
         self.last_stream = 0.0      # última vez que se enviaron bytes de un video
+        self.last_play = 0.0        # último aviso del reproductor de que un video va corriendo
         self.thumb_sem = threading.Semaphore(self.jobs)
         self.frame_sem = threading.Semaphore(2)
         self._fp_locks = defaultdict(threading.Lock)
@@ -233,12 +237,17 @@ class Library:
             except Exception:
                 log.exception("falló el escaneo")
             self.wake.wait(self.scan_interval)
+            # el repaso periódico espera a que dejes de ver el video; uno pedido a mano, no
+            if not self.wake.is_set():
+                while self.busy() and not self.wake.wait(5):
+                    pass
             self.wake.clear()
 
     def _probe_loop(self):
         while True:
             gen, rel = self.q.get()
             try:
+                self.wait_idle()
                 if gen == self.gen:
                     self._probe(rel, gen)
             except FileNotFoundError:
@@ -255,8 +264,25 @@ class Library:
     def stream_tick(self):
         self.last_stream = time.time()
 
+    def play_tick(self):
+        self.last_play = time.time()
+
     def streaming(self, quiet=8):
         return time.time() - self.last_stream < quiet
+
+    def playing(self, quiet=12):
+        return time.time() - self.last_play < quiet
+
+    def busy(self):
+        """Alguien está viendo un video. El reproductor avisa cada pocos segundos mientras corre
+        (los bytes no bastan: con el búfer lleno el navegador deja de pedir un buen rato).
+        Bajarle la prioridad al trabajo de fondo con nice no alcanza en WSL2: la máquina
+        virtual completa le quita CPU y disco al navegador, que corre en Windows."""
+        return self.playing() or self.streaming()
+
+    def wait_idle(self):
+        while self.busy():
+            time.sleep(2)
 
     # ------------------------------------------------------------------- escaneo
     def _enqueue(self, rel, gen):
@@ -410,8 +436,7 @@ class Library:
         while True:
             fp = self.tq.get()
             try:
-                while self.streaming():
-                    time.sleep(2)
+                self.wait_idle()
                 r = self.row(fp)
                 if r is not None:
                     self.thumb_file(r, background=True)
@@ -451,6 +476,7 @@ class Library:
         with self.lock:
             pending = len(self.pending)
         return {"videos": r["n"], "bytes": r["b"], "folders": r["d"], "pending": pending,
+                "waiting": pending > 0 and self.busy(),
                 "scanning": self.scanning, "ready": self.full_done,
                 "configured": root is not None, "root_ok": root is not None and root.is_dir()}
 
@@ -611,8 +637,9 @@ class Library:
                 att.unlink(missing_ok=True)
         return False
 
-    def thumb_file(self, r, mode=None, t=None, background=False):
-        """Ruta de la miniatura (la genera si falta). None si el archivo no tiene imagen."""
+    def thumb_file(self, r, mode=None, t=None, background=False, only_ready=False):
+        """Ruta de la miniatura (la genera si falta). None si el archivo no tiene imagen.
+        Con only_ready=True no genera nada: devuelve False si todavía no existe."""
         fp = r["fp"]
         if mode is None:
             mode, t = default_mode(r), r["thumb_time"]
@@ -633,6 +660,8 @@ class Library:
         out = d / f"{key}.jpg"
         if out.is_file():
             return out
+        if only_ready:
+            return False
         with self._fp_locks[fp]:
             if out.is_file():
                 return out
@@ -674,46 +703,98 @@ class Library:
 
     # ------------------------------------------------------------- modo compatible
     def compat_start(self, r, t):
-        """Si el video se copia sin recodificar, solo se puede arrancar en un keyframe:
-        devuelve el keyframe anterior a t para que el contador del reproductor no se desfase."""
+        """En qué instante del archivo cae el segundo 0 del modo compatible pedido en t.
+
+        Copiando el video solo se puede empezar en un keyframe (hasta varios segundos antes
+        de t), y el MP4 de salida se recorre para que su primer paquete quede en 0. Para no
+        adivinar, se corre el mismo comando que el stream, solo medio segundo y con los tiempos
+        originales (-copyts): el primer paquete más temprano es el 0 del stream. Lee muy
+        poco, así que es rápido aun en el disco de Windows.
+        Recodificando, ffmpeg arranca justo en t y no hace falta preguntar.
+        Devuelve None si no se pudo averiguar: mejor reintentar que adivinar."""
         if t <= 0 or r["vindex"] is None or r["vcodec"] not in COPY_V:
             return max(0.0, t)
         try:
-            out = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", f"{r['vindex']}",
-                 "-read_intervals", f"{max(0.0, t - 30):.3f}%{t + 0.05:.3f}",
-                 "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(self.path_of(r))],
-                capture_output=True, text=True, timeout=30).stdout
-        except subprocess.TimeoutExpired:
-            return t
-        best = None
-        for line in out.splitlines():
-            pts, _, flags = line.partition(",")
-            try:
-                p = float(pts)
-            except ValueError:
-                continue
-            if "K" in flags and p <= t + 0.03 and (best is None or p > best):
-                best = p
-        return best if best is not None else 0.0
+            p = subprocess.run(self.compat_cmd(r, t, probe=True), capture_output=True, text=True, timeout=60)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        tb, first = {}, {}
+        for line in p.stdout.splitlines():
+            if line.startswith("#tb "):
+                idx, _, frac = line[4:].partition(":")
+                num, _, den = frac.strip().partition("/")
+                try:
+                    tb[idx.strip()] = int(num) / int(den)
+                except (ValueError, ZeroDivisionError):
+                    return None
+            elif line and not line.startswith("#"):
+                f = [x.strip() for x in line.split(",")]   # pista, dts, pts, duración, tamaño, crc
+                if len(f) > 2 and f[0] in tb and f[0] not in first:
+                    try:
+                        first[f[0]] = int(f[1]) * tb[f[0]]
+                    except ValueError:
+                        return None
+        if "0" not in first:        # la pista 0 es el video
+            return None
+        return max(0.0, min(first.values()))
 
-    def compat_cmd(self, r, t):
-        """ffmpeg que convierte al vuelo a MP4 fragmentado lo que el navegador no reproduce."""
+    def next_keyframe(self, r, t, window=30.0):
+        """Primer keyframe después de t (en la línea de tiempo de -ss), o None. Para que un salto
+        hacia adelante en modo compatible no caiga otra vez en el keyframe de donde ya ibas."""
+        if r["vindex"] is None:
+            return None
+        try:
+            out = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", f"{r['vindex']}", "-read_intervals", f"{t:.3f}%+{window:.0f}",
+                 "-show_entries", "packet=pts_time,flags:format=start_time", "-of", "json", str(self.path_of(r))],
+                capture_output=True, timeout=60).stdout
+            data = json.loads(out or b"{}")
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            return None
+        try:
+            t0 = float((data.get("format") or {}).get("start_time") or 0)
+        except ValueError:
+            t0 = 0.0
+        best = None
+        for pk in data.get("packets") or []:
+            try:
+                pts = float(pk.get("pts_time")) - t0
+            except (TypeError, ValueError):
+                continue
+            if "K" in (pk.get("flags") or "") and pts > t + 0.05 and (best is None or pts < best):
+                best = pts
+        return best
+
+    def compat_cmd(self, r, t, probe=False):
+        """ffmpeg que convierte al vuelo a MP4 fragmentado lo que el navegador no reproduce.
+        Con probe=True, el mismo comando pero solo medio segundo, con los tiempos del archivo
+        y la lista de paquetes en texto (lo usa compat_start)."""
         vc, ac = r["vcodec"], r["acodec"]
+        copy_v = r["vindex"] is not None and vc in COPY_V
         cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error"]
+        if probe:
+            cmd += ["-copyts", "-start_at_zero"]
         if t > 0:
-            # justo en el keyframe ffmpeg retrocede al anterior; con +30 ms cae exacto en él
-            cmd += ["-ss", f"{t + (0.03 if vc in COPY_V else 0):.3f}"]
+            cmd += ["-ss", f"{t + (COMPAT_NUDGE if copy_v else 0):.3f}"]
+            if copy_v:
+                # el audio arranca en el mismo keyframe que el video; si no, ffmpeg lo cortaba
+                # en t y se oía silencio desde el keyframe hasta ahí
+                cmd += ["-noaccurate_seek"]
+        if probe:
+            cmd += ["-t", "0.5"]
         cmd += ["-i", str(self.path_of(r))]
         if r["vindex"] is not None:
             cmd += ["-map", f"0:{r['vindex']}"]
-            if vc in COPY_V:
+            if copy_v:
                 cmd += ["-c:v", "copy"]
             else:
-                cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+                # sin cuadros B: el primer cuadro sale justo en t (con B se corría dos cuadros)
+                cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-bf", "0", "-pix_fmt", "yuv420p",
                         "-vf", "scale='min(1920,iw)':-2"]
         if ac:
             cmd += ["-map", "0:a:0"] + (["-c:a", "copy"] if ac in COPY_A else ["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
+        if probe:
+            return cmd + ["-avoid_negative_ts", "disabled", "-f", "framecrc", "-"]
         cmd += ["-avoid_negative_ts", "make_zero", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
                 "-f", "mp4", "pipe:1"]
         return cmd

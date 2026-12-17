@@ -24,8 +24,8 @@ Me gusta *poseer* lo que veo: videos musicales, sets en vivo, arte audiovisual q
 - **Tu título y tu miniatura. Opcional.** Si no cambias nada, se usa el nombre del archivo y una miniatura automática. Si quieres:
   - **Título:** el que quieras. *Limpiar* quita cosas como `(Official Video)`, `[4K]` o guiones bajos; *Original* regresa al nombre del archivo.
   - **Miniatura:** automática, **un segundo exacto** (barra, cuadro por cuadro, tira de 12 cuadros o "usar el cuadro donde va el reproductor"), la **portada incrustada** del archivo (yt-dlp mete ahí la miniatura original de YouTube) o **tu propia imagen**. Todo se ajusta a 16:9; los videos verticales o 4:3 se rellenan con el mismo cuadro desenfocado.
-- **Un reproductor como el de YouTube**, con controles propios para que todo esté a la vista: reproducir, siguiente, volumen, **subtítulos**, **velocidad** (de 0.25× a 2×), imagen en imagen, **modo cine** (a todo lo ancho, con la lista de la carpeta abajo) y pantalla completa. Con atajos de teclado: `k` o espacio para pausar, `←` `→` 5 s, `j` `l` 10 s, `f` pantalla completa, `t` modo cine, `c` subtítulos, `+` `-` tamaño de subtítulos, `m` silencio, `<` `>` velocidad.
-- **Subtítulos** que vienen dentro del archivo (MKV, MP4, WebM; `--embed-subs` de yt-dlp) o que están junto a él con el mismo nombre, como los deja `--write-subs` de yt-dlp (`video.mp4` + `video.es.srt`). Sirven `.srt`, `.vtt` y `.ass`. Si los prendes, los siguientes videos los prenden solos en el mismo idioma. Su tamaño va de 75% a 200% (menú CC, o `+` `-`).
+- **Un reproductor como el de YouTube**, con controles propios para que todo esté a la vista: reproducir, siguiente, volumen, **subtítulos**, **velocidad** (de 0.25× a 2×), imagen en imagen, **modo cine** (a todo lo ancho, con la lista de la carpeta abajo) y pantalla completa. Con atajos de teclado: `k` o espacio para pausar, `←` `→` 5 s, `j` `l` 10 s, `f` pantalla completa, `t` modo cine, `c` subtítulos, `+` `-` tamaño de subtítulos, `m` silencio, `<` `>` velocidad, `i` estadísticas (cuadros perdidos, búfer, modo; sirve para saber de dónde sale un tirón).
+- **Subtítulos** que vienen dentro del archivo (MKV, MP4, WebM; `--embed-subs` de yt-dlp) o que están junto a él con el mismo nombre, como los deja `--write-subs` de yt-dlp (`video.mp4` + `video.es.srt`). Sirven `.srt`, `.vtt` y `.ass` (de los de anime se quitan los dibujos y las capas repetidas, y los letreros van arriba). Si los prendes, los siguientes videos los prenden solos en el mismo idioma. Su tamaño va de 75% a 200% (menú CC, o `+` `-`).
 - **Reanuda donde te quedaste** (barra roja en la miniatura) y pasa al **siguiente** video de la carpeta al terminar. *Limpiar avance* quita todas las barras.
 - **Reproduce casi todo.** MP4, WebM y MKV con H.264, VP9 o AV1 van directo. Lo que el navegador no soporta (AVI, WMV, FLV, MPEG-4 Part 2, audio AC-3/DTS…) se convierte al vuelo con ffmpeg. Si la reproducción se traba, a los pocos segundos se reanuda sola.
 - **Tus archivos no se tocan.** Tus discos se montan en solo lectura. Títulos y miniaturas siguen a cada video por una huella de su contenido, así que **si lo renombras o lo mueves, los conserva**.
@@ -60,7 +60,7 @@ docker compose up -d --build
 
 Abre **http://localhost:8080**, entra a **ajustes** (el ícono de controles, arriba a la derecha) y elige la carpeta de tus videos: navegando por los discos o escribiendo la ruta como la ves en Windows (`C:\Users\tú\Videos`). Se puede cambiar cuando quieras, sin tocar el servidor.
 
-La primera construcción tarda un par de minutos porque instala ffmpeg; las siguientes, segundos. La primera vez analiza todos los videos (duración, resolución, códecs) y va generando las miniaturas en segundo plano; puedes empezar a ver desde el principio. Después solo revisa cambios cada `SCAN_INTERVAL` segundos, o al instante con el botón ↻.
+La primera construcción tarda un par de minutos porque instala ffmpeg; las siguientes, segundos. La primera vez analiza todos los videos (duración, resolución, códecs) y va generando las miniaturas en segundo plano; puedes empezar a ver desde el principio. Mientras un video corre, ese trabajo espera a que pauses, para no quitarle disco ni CPU. Después solo revisa cambios cada `SCAN_INTERVAL` segundos, o al instante con el botón ↻.
 
 **Fuera de WSL** (Linux nativo, macOS), `/mnt` no es donde están tus archivos. Copia `.env.example` como `.env` y pon en `HOST_DIR` lo que la app puede ver, por ejemplo `HOST_DIR=/home/tu_usuario` o `HOST_DIR=/Users/tu_usuario`. En hosts con SELinux (Fedora, RHEL, Oracle Linux) usa `:ro,z` en ese volumen.
 
@@ -101,7 +101,7 @@ Lo que cambia algo (carpeta, títulos, fondo) solo se acepta si viene de la prop
 
 ## Modo compatible
 
-El navegador reproduce directo MP4, WebM y MKV con H.264, VP9 o AV1. Para todo lo demás, ffmpeg convierte el video **al vuelo** a MP4 fragmentado (copiando la pista de video cuando se puede, así que es ligero) y la página muestra su propia barra de avance. Si un video "nativo" falla, cambia solo a este modo; también puedes activarlo con el botón *modo compatible*, útil cuando un video se ve pero no suena.
+El navegador reproduce directo MP4, WebM y MKV con H.264, VP9 o AV1. Para todo lo demás, ffmpeg convierte el video **al vuelo** a MP4 fragmentado (copiando la pista de video cuando se puede, así que es ligero) y la página muestra su propia barra de avance. Copiando el video solo se puede empezar en un keyframe, así que al saltar puede arrancar unos segundos antes del punto que elegiste (el tiempo y los subtítulos siguen exactos). Si un video "nativo" falla, cambia solo a este modo; también puedes activarlo con el botón *modo compatible*, útil cuando un video se ve pero no suena.
 
 ## Imagen de fondo
 
@@ -137,7 +137,7 @@ Notas:
 ## Cómo está hecho
 
 - **Backend:** Python 3.12 + Flask + gunicorn, a propósito con un solo proceso y varios hilos, porque el índice y la cola de análisis viven en memoria. SQLite (WAL) guarda el índice, los títulos y las miniaturas elegidas.
-- **Video:** ffprobe lee los metadatos; ffmpeg hace las miniaturas, los cuadros del editor, la conversión al vuelo, los subtítulos (a WebVTT) y la imagen de fondo. Los archivos se envían con peticiones por rangos en bloques de 1 MB, y las miniaturas en segundo plano se hacen a un lado mientras algo se reproduce.
+- **Video:** ffprobe lee los metadatos; ffmpeg hace las miniaturas, los cuadros del editor, la conversión al vuelo, los subtítulos (a WebVTT) y la imagen de fondo. Los archivos se envían con peticiones por rangos en bloques de 1 MB, y el análisis y las miniaturas en segundo plano esperan mientras algo se reproduce (el reproductor avisa cada pocos segundos).
 - **Idiomas:** todos los textos de la interfaz están en `app/i18n.py`. Para agregar un idioma, copia el bloque `"en"` (y sus frases), tradúcelo y agrega su código a `LANGS` y `LOCALES`.
 - **Frontend:** HTML, CSS y JavaScript sin frameworks ni paso de compilación. Fuentes Anton y Nunito Sans e íconos de Bootstrap Icons, todo incluido en el proyecto.
 - Funciona detrás de un proxy en una subruta, porque todas las rutas de la página son relativas. Para que adelantar sea fluido, usa `proxy_buffering off;` en el proxy.

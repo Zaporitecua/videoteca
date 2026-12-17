@@ -350,6 +350,7 @@ input[type=range] { accent-color: var(--accent); }
   text-align: center; pointer-events: none; transition: bottom .2s;
 }
 .player.ui .psubs { bottom: 78px; }
+.psubs.top, .player.ui .psubs.top { top: 5%; bottom: auto; }
 /* el tamaño sigue al reproductor (normal, cine, pantalla completa) y se multiplica por --cc,
    que eliges en el menú de subtítulos; el renglón llega a ~30 em antes de partirse */
 .player { container-type: inline-size; }
@@ -367,9 +368,24 @@ input[type=range] { accent-color: var(--accent); }
 .pc-size:hover { background: rgba(255, 255, 255, .1); }
 .pc-size.on { border-color: #fff; background: #fff; color: #141214; }
 
+/* estadísticas (tecla i) */
+.pstats {
+  position: absolute; top: 12px; left: 12px; z-index: 4; min-width: 250px; max-width: min(430px, calc(100% - 24px)); padding: 4px 14px 10px;
+  border-radius: 10px; background: rgba(12, 10, 12, .84); color: #fff; font: 500 12px/1.45 var(--text); font-variant-numeric: tabular-nums;
+}
+.pstats[hidden] { display: none; }
+.pst-h { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; font-weight: 700; font-size: 10.5px; letter-spacing: .16em; text-transform: uppercase; color: rgba(255, 255, 255, .6); }
+.pst-x { margin-right: -10px; padding: 6px 8px; border: 0; background: none; color: #fff; cursor: pointer; opacity: .75; }
+.pst-x:hover { opacity: 1; }
+.pstats > div:not(.pst-h) { display: grid; grid-template-columns: 82px 1fr; gap: 10px; padding: 2px 0; }
+.pstats b { font-weight: 700; color: rgba(255, 255, 255, .6); }
+.pstats small { display: block; margin-top: 2px; font-size: 11px; color: rgba(255, 255, 255, .62); }
+.pc-sep { height: 1px; margin: 6px 0; background: rgba(255, 255, 255, .12); }
+
 .pspin { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; font-size: 44px; color: rgba(255, 255, 255, .85); opacity: 0; pointer-events: none; transition: opacity .2s; }
 .player.wait .pspin { opacity: 1; }
 .player.fs { border-radius: 0; box-shadow: none; }
+.player #toasts { top: 20px; bottom: auto; }       /* en pantalla completa: arriba, lejos de los controles */
 .player.fs .cine-btn { display: none; }
 
 .wtitle { margin: 26px 0 0; font-size: clamp(24px, 2.4vw, 34px); font-weight: 800; line-height: 1.18; letter-spacing: -.015em; word-break: break-word; }

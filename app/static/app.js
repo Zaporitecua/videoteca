@@ -131,10 +131,30 @@ function pumpThumbs() {
     let done = false;
     const finish = () => { if (done) return; done = true; thumbBusy--; pumpThumbs(); };
     img.addEventListener("load", finish, { once: true });
-    img.addEventListener("error", finish, { once: true });
+    img.addEventListener("error", () => { finish(); thumbLater(img); }, { once: true });
     setTimeout(finish, 30000);
     img.src = img.dataset.src;
   }
+}
+// Mientras ves un video el servidor no genera las miniaturas que faltan (contesta 503):
+// se vuelven a pedir cuando pausas o termina.
+const thumbWait = [];
+let thumbWaitT = null;
+function thumbLater(img) {
+  const n = +(img.dataset.tries || 0) + 1;
+  if (n > 40 || !img.isConnected) return;
+  img.dataset.tries = n;
+  img.removeAttribute("src");
+  thumbWait.push(img);
+  clearTimeout(thumbWaitT);
+  thumbWaitT = setTimeout(flushThumbs, 13000);
+}
+function flushThumbs() {
+  clearTimeout(thumbWaitT);
+  const v = $("#player");
+  if (v && !v.paused && !v.ended) { thumbWaitT = setTimeout(flushThumbs, 13000); return; }
+  thumbQ.push(...thumbWait.splice(0).filter((img) => img.isConnected));
+  pumpThumbs();
 }
 function watchThumbs() {
   $$("img[data-src]:not([src]):not([data-q])").forEach((img) => {
@@ -493,6 +513,8 @@ function playerHtml(v, next) {
   const b = (k, icon, extra = "") => `<button type="button" class="pc-b" data-pc="${k}"${extra}><i class="bi bi-${icon}"></i></button>`;
   return `<video id="player" playsinline preload="metadata" poster="${thumbUrl(v)}"></video>
     <div class="psubs" id="psubs"></div>
+    <div class="psubs top" id="psubs-top"></div>
+    <div class="pstats" id="pstats" hidden></div>
     <div class="pspin"><i class="bi bi-arrow-repeat spin"></i></div>
     <div class="pc" id="pc">
       <div class="pc-seek" id="pc-seek" aria-label="${tr("watch.position")}">
@@ -528,12 +550,14 @@ const trackLabel = (t, i) => (t.title || langName(t.lang) || tr("pc.cc_track", {
 
 function setupPlayer(v, next, tok) {
   const vid = $("#player"), box = $("#pbox"), pc = $("#pc"), menu = $("#pc-menu"), btn = $("#w-compat");
-  const seekEl = $("#pc-seek"), tip = $("#pc-tip"), vr = $("#pc-vr"), subsBox = $("#psubs");
+  const seekEl = $("#pc-seek"), tip = $("#pc-tip"), vr = $("#pc-vr"), subsBox = $("#psubs"), subsTop = $("#psubs-top");
+  const statsEl = $("#pstats");
   const doneEl = $("#pc-done"), knobEl = $("#pc-knob"), timeEl = $("#pc-time"), bufEl = $("#pc-buf");
   const pcb = (k) => $(`[data-pc="${k}"]`, pc);
   const dur = v.duration || 0;
   let compat = false, offset = 0, lastSave = 0, scrub = null, lastPointer = "mouse", alive = true;
-  const pos = () => (compat ? offset : 0) + (vid.currentTime || 0);
+  let pendingAt = null;     // a dónde va mientras el video recargado todavía no llega ahí
+  const pos = () => pendingAt ?? (compat ? offset : 0) + (vid.currentTime || 0);
 
   // ------------------------------------------------ controles visibles / ocultos
   // Visibles en pausa o al mover el mouse; reproduciendo se van a los 2.5 s (y el cursor también).
@@ -593,7 +617,8 @@ function setupPlayer(v, next, tok) {
 
   const seekTo = (t) => {
     t = Math.max(0, dur ? Math.min(dur - 0.3, t) : t);
-    if (compat) startCompat(t, !vid.paused);
+    if (compat) startCompat(t, !vid.paused, pos());
+    else if (pendingAt != null) pendingAt = t;            // todavía recargando: que llegue aquí
     else { try { vid.currentTime = t; } catch { /* todavía sin metadatos */ } }
     paint(); showUi();
   };
@@ -659,7 +684,8 @@ function setupPlayer(v, next, tok) {
   };
   const item = (attr, label, on) => `<button type="button" class="pc-item${on ? " on" : ""}" ${attr}><i class="bi bi-check2"></i>${esc(label)}</button>`;
   const speedMenu = () => `<div class="pc-mh">${tr("pc.speed")}</div>` +
-    RATES.map((r) => item(`data-rate="${r}"`, r === 1 ? tr("pc.normal") : `${r}x`, r === vid.playbackRate)).join("");
+    RATES.map((r) => item(`data-rate="${r}"`, r === 1 ? tr("pc.normal") : `${r}x`, r === vid.playbackRate)).join("") +
+    `<div class="pc-sep"></div>` + item(`data-stats="1"`, tr("pc.stats"), !statsEl.hidden);
   const ccMenu = () => `<div class="pc-mh">${tr("pc.cc").replace(/\s*\(.\)$/, "")}</div>` + (tracks.length
     ? item(`data-track="-1"`, tr("pc.cc_off"), !active) + tracks.map((t, i) => item(`data-track="${i}"`, trackLabel(t.info, i), active === t)).join("")
     : `<p class="pc-note"><b>${tr("pc.cc_none")}</b>${tr("pc.cc_hint")}</p>`)
@@ -672,6 +698,7 @@ function setupPlayer(v, next, tok) {
     if (!it) return;
     if (it.dataset.rate) setRate(+it.dataset.rate);
     if (it.dataset.track) chooseTrack(tracks[+it.dataset.track] || null);
+    if (it.dataset.stats) toggleStats();
     closeMenu();
   });
 
@@ -703,9 +730,12 @@ function setupPlayer(v, next, tok) {
     for (let n = w.nextNode(); n; n = w.nextNode()) n.data = n.data.replace(/[ \t]*\n(?![ \t]*[-–—])[ \t]*/g, " ");
     return node;
   };
+  // Los que traen "line:0" (letreros de los .ass de anime, \an8) van arriba.
+  const isTop = (c) => typeof c.line === "number" && (c.snapToLines ? c.line >= 0 : c.line < 50);
   const loadCues = () => {
     const cl = active?.el.track.cues;
-    cueList = cl ? Array.from(cl, (c) => ({ s: c.startTime, e: c.endTime, c })).sort((a, b) => a.s - b.s) : [];
+    cueList = cl ? Array.from(cl, (c) => ({ s: c.startTime, e: c.endTime, c, k: (isTop(c) ? "^" : "_") + c.text }))
+      .sort((a, b) => a.s - b.s) : [];
     maxDur = cueList.reduce((m, x) => Math.max(m, x.e - x.s), 0);
     shown = null;
     renderCues();
@@ -718,17 +748,27 @@ function setupPlayer(v, next, tok) {
       let lo = 0, hi = cueList.length;           // primer subtítulo que empieza después de t
       while (lo < hi) { const m = (lo + hi) >> 1; if (cueList[m].s <= t) lo = m + 1; else hi = m; }
       for (let i = lo - 1; i >= 0 && cueList[i].s >= t - maxDur; i--) if (cueList[i].e > t) act.unshift(cueList[i]);
-      key = act.map((x) => x.s).join(",");
+      // el mismo texto dos veces a la vez (capas de un letrero) se muestra una sola vez, y la
+      // llave es el texto: si el siguiente subtítulo dice lo mismo, la página no se toca
+      if (act.length > 1) act = act.filter((x, i) => act.findIndex((y) => y.k === x.k) === i);
+      key = act.map((x) => x.k).join("\u0001");
     }
     if (key === shown) return;
     if (!act.length && key !== "wait" && Date.now() < sampleUntil) return;   // dejar ver el ejemplo
+    const before = shown;
     shown = key;
-    subsBox.textContent = "";
-    if (key === "wait") { subsBox.innerHTML = `<span class="wait">${tr("pc.cc_loading")}</span>`; return; }
-    for (const x of act) {
-      const line = document.createElement("span");
-      try { line.append(x.c.getCueAsHTML()); } catch { line.textContent = x.c.text; }
-      subsBox.append(flow(line));
+    if (key === "wait") { subsTop.textContent = ""; subsBox.innerHTML = `<span class="wait">${tr("pc.cc_loading")}</span>`; return; }
+    // cada caja se rehace solo si lo suyo cambió (un letrero de arriba no se redibuja con cada diálogo)
+    const part = (k, top) => (k || "").split("\u0001").filter((x) => x && (x[0] === "^") === top).join("\u0001");
+    for (const [box, top] of [[subsTop, true], [subsBox, false]]) {
+      if (before != null && before !== "wait" && before !== "sample" && part(before, top) === part(key, top)) continue;
+      box.textContent = "";
+      for (const x of act) {
+        if ((x.k[0] === "^") !== top) continue;
+        const line = document.createElement("span");
+        try { line.append(x.c.getCueAsHTML()); } catch { line.textContent = x.c.text; }
+        box.append(flow(line));
+      }
     }
   };
   ["timeupdate", "seeked", "loadedmetadata"].forEach((ev) => vid.addEventListener(ev, renderCues));
@@ -794,9 +834,12 @@ function setupPlayer(v, next, tok) {
     else if (box.webkitRequestFullscreen) box.webkitRequestFullscreen();
     else if (vid.webkitEnterFullscreen) vid.webkitEnterFullscreen();     // iPhone: el reproductor del sistema
   };
+  // los avisos viven fuera del reproductor: en pantalla completa se meten en él para que se vean
+  const toastHost = $("#toasts");
   const onFs = () => {
     const on = fsEl() === box, b = pcb("fs");
     box.classList.toggle("fs", on);
+    (on ? box : document.body).appendChild(toastHost);
     b.innerHTML = `<i class="bi bi-fullscreen${on ? "-exit" : ""}"></i>`;
     b.title = tr(on ? "pc.fs_exit" : "pc.fs");
   };
@@ -830,25 +873,53 @@ function setupPlayer(v, next, tok) {
   // ------------------------------------------------ nativo / modo compatible
   const markCompat = () => { btn.classList.toggle("on", compat); box.classList.toggle("compat", compat); };
 
-  async function startCompat(t, play = true) {
+  // Cada arranque invalida a los anteriores: una respuesta lenta de un arranque viejo ya no
+  // pisa a uno nuevo (antes podía dejar el video de un punto con el contador de otro).
+  let gen = 0;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function startCompat(t, play = true, from = null) {
+    const my = ++gen;
+    pendingAt = t;            // mientras el servidor contesta, varios saltos seguidos se suman
     compat = true;
     markCompat();
-    let start = t;
-    try { start = (await api(`api/videos/${v.id}/seekpoint?t=${t.toFixed(3)}`)).start; } catch { /* se usa t */ }
-    if (tok !== token) return;
+    // Copiando el video, el stream arranca en un keyframe antes de t (hasta varios segundos) y
+    // el servidor dice en cuál: se le pide exactamente el mismo t que al stream. Sin ese dato
+    // el contador y los subtítulos se desfasarían, así que se reintenta en vez de suponer t.
+    // Al adelantar se manda también de dónde vienes: si el keyframe quedara antes, el servidor
+    // se va al siguiente y contesta con el nuevo t.
+    let at = t.toFixed(3), start = null;
+    const after = from != null && t > from ? `&after=${from.toFixed(3)}` : "";
+    for (let i = 0; start == null && i < 6; i++) {
+      if (i) { box.classList.add("wait"); await sleep(Math.min(5000, 1000 * i)); }
+      if (my !== gen || tok !== token) return;
+      try {
+        const d = await api(`api/videos/${v.id}/seekpoint?t=${at}${after}`);
+        start = d.start;
+        if (d.t != null) at = d.t.toFixed(3);
+      } catch { /* reintenta */ }
+      if (my !== gen || tok !== token) return;
+    }
+    if (start == null) { start = t; toast(tr("play.offset"), tr("play.offset_sub"), true); }
     offset = start;
-    vid.src = `media/${v.id}/compat?t=${start}`;
+    pendingAt = null;
+    vid.src = `media/${v.id}/compat?t=${at}`;
     paint();
     renderCues();
     if (play) vid.play().catch(() => {});
   }
   let reloads = 0;
   function startNative(t, play = true) {
+    const my = ++gen;
     compat = false;
     offset = 0;
     markCompat();
+    pendingAt = t > 0 ? t : null;
     vid.src = `media/${v.id}${reloads ? `?r=${reloads}` : ""}`;
-    if (t > 0) vid.addEventListener("loadedmetadata", () => { try { vid.currentTime = t; } catch { /* nada */ } }, { once: true });
+    if (t > 0) vid.addEventListener("loadedmetadata", () => {
+      if (my !== gen) return;
+      try { vid.currentTime = pendingAt ?? t; } catch { /* nada */ }
+      pendingAt = null;
+    }, { once: true });
     if (play) vid.play().catch(() => {});
   }
 
@@ -875,21 +946,46 @@ function setupPlayer(v, next, tok) {
     compat ? startNative(t, !vid.paused) : startCompat(t, !vid.paused);
   });
 
-  // Vigilante: si la reproducción se queda congelada unos segundos sin que la hayas
-  // pausado, vuelve a pedir el video justo donde iba (lo mismo que hacías a mano).
-  let lastT = -1, stuckSince = 0, recent = [];
+  // Vigilante: si la reproducción se congela sin que la hayas pausado, vuelve a pedir el video
+  // donde iba. Si siguen llegando datos (disco lento) solo espera: recargar tiraría lo que ya
+  // bajó y empezaría de cero, que era lo que hacía el ciclo de "carga, arranca, vuelve a
+  // cargar". Cada recarga seguida espera el doble (10 s, 20 s, 40 s…). Al modo compatible
+  // solo cambia si dos veces el navegador tiene el video cargado por delante y aun así no
+  // avanza (algo del archivo que no sabe leer); si lo que falta son datos, no ayudaría.
+  // Además avisa al servidor cada 4 s que el video va corriendo: así el análisis y las
+  // miniaturas de fondo esperan y no le quitan disco ni CPU.
+  let lastT = -1, movedAt = Date.now(), dataAt = Date.now(), bufEnd = 0, patience = 10000, calmAt = Date.now();
+  let beat = 0, jams = 0;
+  const bufferedEnd = () => { const b = vid.buffered; return b.length ? b.end(b.length - 1) : 0; };
+  const aheadOf = (t) => {               // segundos ya cargados a partir de t
+    const b = vid.buffered;
+    for (let i = 0; i < b.length; i++) if (b.start(i) <= t + 0.1 && b.end(i) > t) return b.end(i) - t;
+    return 0;
+  };
+  vid.addEventListener("progress", () => { dataAt = Date.now(); });
+  vid.addEventListener("seeking", () => { movedAt = Date.now(); });
+  const beatNow = () => api("api/playing", { method: "POST" }).catch(() => {});
+  vid.addEventListener("playing", beatNow);
   const watchdog = setInterval(() => {
     if (tok !== token || !vid.getAttribute("src")) return;
-    const t = vid.currentTime;
-    if (vid.paused || vid.ended || Math.abs(t - lastT) > 0.05) { lastT = t; stuckSince = 0; return; }
-    if (!stuckSince) { stuckSince = Date.now(); return; }
-    if (Date.now() - stuckSince < 6000) return;
-    stuckSince = 0;
+    const now = Date.now(), t = vid.currentTime, running = !vid.paused && !vid.ended;
+    if (running && ++beat % 4 === 0) beatNow();
+    if (!running || Math.abs(t - lastT) > 0.05) {
+      lastT = t;
+      movedAt = now;
+      if (running && now - calmAt > 60000) { patience = 10000; jams = 0; }   // un minuto sin problemas
+      return;
+    }
+    const be = bufferedEnd();
+    if (Math.abs(be - bufEnd) > 0.05) { bufEnd = be; dataAt = now; }
+    const stuck = now - movedAt, quiet = now - dataAt;
+    const jammed = !vid.seeking && stuck > 8000 && (vid.readyState >= 3 || aheadOf(t) > 3);   // tiene con qué seguir y no sigue
+    if (!jammed && !(stuck > patience && quiet > patience) && stuck < 60000) return;
     const at = pos();
-    recent = recent.filter((x) => Date.now() - x < 120000);
-    recent.push(Date.now());
+    movedAt = dataAt = calmAt = now;
+    patience = Math.min(patience * 2, 60000);
     reloads++;
-    if (!compat && recent.length >= 3) {
+    if (!compat && jammed && ++jams >= 2) {
       toast(tr("play.stuck_many"), tr("play.stuck_many_sub"), false, "bi-magic");
       startCompat(at);
     } else {
@@ -897,10 +993,58 @@ function setupPlayer(v, next, tok) {
       compat ? startCompat(at) : startNative(at);
     }
   }, 1000);
-  vid.addEventListener("pause", pumpThumbs);
+  // --------------------------------------------------- estadísticas (tecla i)
+  // Para saber de dónde sale un tirón: si el navegador tira cuadros, si el búfer se vacía o si
+  // es la pantalla (un video de 23.976 fps en un monitor de 60 Hz nunca avanza del todo parejo).
+  let statsT = null, hz = 0, hzRaf = 0;
+  const drops = [];
+  const COPY_VC = new Set(["h264", "vp9", "av1"]);   // los que el modo compatible copia sin recodificar
+  const drawStats = () => {
+    if (tok !== token) return;
+    let q = null;
+    try { q = vid.getVideoPlaybackQuality(); } catch { /* navegador viejo */ }
+    const now = Date.now();
+    if (q) { drops.push([now, q.droppedVideoFrames]); while (now - drops[0][0] > 10500) drops.shift(); }
+    const fps = v.fps || 0;
+    const row = (k, val) => val ? `<div><b>${tr(k)}</b><span>${val}</span></div>` : "";
+    const mode = !compat ? tr("ps.native")
+      : `${tr(COPY_VC.has(v.vcodec) ? "ps.compat_copy" : "ps.compat_enc")} · ${tr("ps.from", { t: fmtDur(offset) })}`;
+    const cadence = hz && fps && Math.abs(hz / fps - Math.round(hz / fps)) > 0.04
+      ? `<small>${tr("ps.cadence", { fps: +fps.toFixed(3), hz })}</small>` : "";
+    const ahead = aheadOf(vid.currentTime);
+    const running = !vid.paused && !vid.ended;
+    statsEl.innerHTML = `<div class="pst-h">${tr("ps.title")}<button type="button" class="pst-x" title="${tr("ps.close")}"><i class="bi bi-x-lg"></i></button></div>`
+      + row("ps.mode", esc(mode))
+      + row("ps.video", esc([vid.videoWidth ? `${vid.videoWidth}×${vid.videoHeight}` : "", v.vcodec ? codec(v.vcodec) : "", fps ? `${+fps.toFixed(3)} fps` : ""].filter(Boolean).join(" · ")))
+      + row("ps.audio", v.acodec ? esc(codec(v.acodec)) : "")
+      + row("ps.screen", hz ? `${hz} Hz${cadence}` : "…")
+      + row("ps.frames", q ? tr("ps.frames_v", { d: q.droppedVideoFrames, n: q.totalVideoFrames, l: q.droppedVideoFrames - drops[0][1] }) : "")
+      + row("ps.buffer", tr("ps.buffer_v", { s: ahead.toFixed(1) }) + (running && now - dataAt > 3000 && ahead < 2 ? ` · ${tr("ps.nodata")}` : ""))
+      + row("ps.reloads", String(reloads))
+      + row("ps.subs", active ? esc(tr("ps.subs_v", { name: trackLabel(active.info, tracks.indexOf(active)), n: cueList.length })) : tr("pc.cc_off"));
+  };
+  const toggleStats = () => {
+    const on = statsEl.hidden;
+    statsEl.hidden = !on;
+    clearInterval(statsT);
+    cancelAnimationFrame(hzRaf);
+    if (!on) return;
+    let n = 0, t0 = performance.now();
+    const count = (ts) => {                       // cuántas veces por segundo dibuja la pantalla
+      n++;
+      if (ts - t0 >= 1000) { hz = Math.round(n * 1000 / (ts - t0)); n = 0; t0 = ts; }
+      hzRaf = requestAnimationFrame(count);
+    };
+    hzRaf = requestAnimationFrame(count);
+    drawStats();
+    statsT = setInterval(drawStats, 1000);
+  };
+  statsEl.addEventListener("click", (e) => { if (e.target.closest(".pst-x")) toggleStats(); });
+
+  vid.addEventListener("pause", () => { if (thumbWait.length) { clearTimeout(thumbWaitT); thumbWaitT = setTimeout(flushThumbs, 13000); } pumpThumbs(); });
 
   // ------------------------------------------------------------------ teclado
-  // k / espacio: pausa · f: pantalla completa · m: silencio · c: subtítulos · t: modo cine
+  // k / espacio: pausa · f: pantalla completa · m: silencio · c: subtítulos · t: modo cine · i: estadísticas
   // ← →: 5 s · j l: 10 s · < >: velocidad · + -: tamaño de subtítulos · 0–9: saltar a 0 %–90 %
   const keys = (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return false;
@@ -910,6 +1054,7 @@ function setupPlayer(v, next, tok) {
     else if (k === "f") toggleFs();
     else if (k === "m") toggleMute();
     else if (k === "c") toggleCc();
+    else if (k === "i") toggleStats();
     else if (k === "+" || k === "=" || k === "-") stepCcSize(k === "-" ? -1 : 1);
     else if (k === "ArrowLeft" || k === "j") seekTo(pos() - (k === "j" ? 10 : 5));
     else if (k === "ArrowRight" || k === "l") seekTo(pos() + (k === "l" ? 10 : 5));
@@ -930,12 +1075,15 @@ function setupPlayer(v, next, tok) {
 
   cleanup = () => {
     clearInterval(watchdog);
+    clearInterval(statsT);
+    cancelAnimationFrame(hzRaf);
     clearTimeout(uiTimer);
     if (vid.currentTime) saveProgress(v.id, pos(), dur);
     alive = false;
     cancelAnimationFrame(raf);
     document.removeEventListener("fullscreenchange", onFs);
     document.removeEventListener("webkitfullscreenchange", onFs);
+    document.body.appendChild(toastHost);
     if (fsEl() === box) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
     vid.pause();
     vid.removeAttribute("src");
@@ -1385,9 +1533,10 @@ async function stats() {
     const busy = s.pending > 0 || (!s.ready && s.scanning);
     const chip = $("#indexing");
     chip.classList.toggle("d-none", !busy);
-    chip.querySelector("span").textContent = s.pending ? tr("stats.analyzing", { n: s.pending }) : tr("stats.scanning");
+    chip.querySelector("span").textContent = s.waiting ? tr("stats.waiting", { n: s.pending })
+      : s.pending ? tr("stats.analyzing", { n: s.pending }) : tr("stats.scanning");
   }
-  statsTimer = setTimeout(stats, s && (s.pending || !s.ready) ? 2500 : 20000);
+  statsTimer = setTimeout(stats, s && s.waiting ? 10000 : s && (s.pending || !s.ready) ? 2500 : 20000);
 }
 
 function route() {

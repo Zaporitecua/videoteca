@@ -430,11 +430,11 @@ def api_video_update(vid):
         changes["thumb_mode"] = mode
         changes["thumb_time"] = None
         if mode == "time":
-            t = as_float(data.get("thumb_time"))
-            if t is None or t < 0:
+            at = as_float(data.get("thumb_time"))
+            if at is None or at < 0:
                 return jsonify(error=t("err.bad_time")), 400
             dur = r["duration"] or 0
-            changes["thumb_time"] = round(min(t, dur) if dur else t, 3)
+            changes["thumb_time"] = round(min(at, dur) if dur else at, 3)
     r = lib.set_meta(vid, **changes)
     return jsonify(video=lib.to_dict(r))
 
@@ -472,7 +472,12 @@ def placeholder(r):
 @app.get("/thumb/<vid>.jpg")
 def thumb(vid):
     r = get_row(vid)
-    p = lib.thumb_file(r)
+    # Mientras ves un video, las miniaturas que faltan (las de la lista de al lado, por
+    # ejemplo) no se generan: ffmpeg le quitaría CPU y disco a la reproducción. Las que ya
+    # existen sí se mandan; app.js vuelve a pedir las demás cuando pausas.
+    p = lib.thumb_file(r, only_ready=lib.busy())
+    if p is False:
+        return Response(status=503, headers={"Retry-After": "10", "Cache-Control": "no-store"})
     if p is None:
         return placeholder(r)
     resp = send_file(p, mimetype="image/jpeg", conditional=True)
@@ -527,7 +532,25 @@ def media(vid):
 def seekpoint(vid):
     r = get_row(vid)
     t = max(0.0, as_float(request.args.get("t"), 0.0))
-    return jsonify(start=round(lib.compat_start(r, t), 3))
+    after = as_float(request.args.get("after"))
+    start = lib.compat_start(r, t)
+    # Salto hacia adelante que caería en el keyframe de donde ya ibas (copiando el video solo
+    # se puede empezar en uno): se va al siguiente, para que adelantar siempre adelante.
+    if start is not None and after is not None and t > after and start <= after + 0.5:
+        nk = lib.next_keyframe(r, t)
+        if nk is not None:
+            t = round(nk, 3)
+            start = lib.compat_start(r, t)
+    if start is None:   # app.js reintenta; adivinar desfasaría los subtítulos
+        return jsonify(error="seekpoint"), 503
+    return jsonify(start=round(start, 3), t=round(t, 3))
+
+
+@app.post("/api/playing")
+def api_playing():
+    """El reproductor avisa cada pocos segundos mientras un video corre: el trabajo de fondo espera."""
+    lib.play_tick()
+    return jsonify(ok=True)
 
 
 @app.get("/media/<vid>/compat")
