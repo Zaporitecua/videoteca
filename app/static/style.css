@@ -351,6 +351,9 @@ input[type=range] { accent-color: var(--accent); }
 }
 .player.ui .psubs { bottom: 78px; }
 .psubs.top, .player.ui .psubs.top { top: 5%; bottom: auto; }
+/* vacías no se dibujan: Chrome dejaba una raya de 1 px donde estaba la caja de arriba al
+   pasar de pantalla completa a modo cine */
+.psubs:empty { display: none; }
 /* el tamaño sigue al reproductor (normal, cine, pantalla completa) y se multiplica por --cc,
    que eliges en el menú de subtítulos; el renglón llega a ~30 em antes de partirse */
 .player { container-type: inline-size; }
