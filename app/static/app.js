@@ -528,6 +528,7 @@ function playerHtml(v, next) {
           <input type="range" class="pc-vr" id="pc-vr" min="0" max="1" step="0.05" aria-label="${tr("pc.volume")}"></div>
         <span class="pc-time" id="pc-time">0:00 / ${fmtDur(v.duration)}</span>
         <span class="pc-sp"></span>
+        ${b("loop", "repeat", ` title="${tr("pc.loop")}" aria-pressed="false"`)}
         ${b("cc", "badge-cc", ` title="${tr("pc.cc")}"`)}
         <button type="button" class="pc-b pc-rate" data-pc="speed" title="${tr("pc.speed")}">1x</button>
         ${document.pictureInPictureEnabled ? b("pip", "pip", ` title="${tr("pc.pip")}"`) : ""}
@@ -862,6 +863,7 @@ function setupPlayer(v, next, tok) {
     else if (k === "cc") openMenu("cc", ccMenu());      // idioma y tamaño; la tecla c los prende y apaga directo
     else if (k === "pip") togglePip();
     else if (k === "fs") toggleFs();
+    else if (k === "loop") toggleLoop();
   });
 
   // ------------------------------------------------------------ cargando…
@@ -871,7 +873,25 @@ function setupPlayer(v, next, tok) {
     vid.addEventListener(ev, () => { clearTimeout(spinT); box.classList.remove("wait"); }));
 
   // ------------------------------------------------ nativo / modo compatible
-  const markCompat = () => { btn.classList.toggle("on", compat); box.classList.toggle("compat", compat); };
+  // ------------------------------------------------------------- bucle (r)
+  // Se queda prendido para los siguientes videos, como la reproducción automática (que no
+  // avanza mientras el bucle esté prendido). En modo nativo lo hace el navegador, sin corte;
+  // en modo compatible el video no se puede rebobinar, así que al terminar se pide desde 0.
+  let looping = store.get("vt.loop", false);
+  const syncLoop = () => {
+    const lb = pcb("loop");
+    vid.loop = looping && !compat;
+    lb.classList.toggle("on", looping);
+    lb.setAttribute("aria-pressed", String(looping));
+    lb.title = tr(looping ? "pc.loop_off" : "pc.loop");
+  };
+  const toggleLoop = () => {
+    looping = !looping;
+    store.set("vt.loop", looping);
+    syncLoop();
+  };
+
+  const markCompat = () => { btn.classList.toggle("on", compat); box.classList.toggle("compat", compat); syncLoop(); };
 
   // Cada arranque invalida a los anteriores: una respuesta lenta de un arranque viejo ya no
   // pisa a uno nuevo (antes podía dejar el video de un punto con el contador de otro).
@@ -939,6 +959,11 @@ function setupPlayer(v, next, tok) {
   vid.addEventListener("pause", () => { if (alive) saveProgress(v.id, pos(), dur); });
   vid.addEventListener("ended", () => {
     saveProgress(v.id, dur, dur);
+    if (looping) {            // en nativo el navegador ya da la vuelta solo; esto es para el modo compatible
+      if (compat) startCompat(0);
+      else { vid.currentTime = 0; vid.play().catch(() => {}); }
+      return;
+    }
     if (next && store.get("vt.autonext", true)) location.hash = `#/v/${next.id}`;
   });
   btn.addEventListener("click", () => {
@@ -1044,7 +1069,7 @@ function setupPlayer(v, next, tok) {
   vid.addEventListener("pause", () => { if (thumbWait.length) { clearTimeout(thumbWaitT); thumbWaitT = setTimeout(flushThumbs, 13000); } pumpThumbs(); });
 
   // ------------------------------------------------------------------ teclado
-  // k / espacio: pausa · f: pantalla completa · m: silencio · c: subtítulos · t: modo cine · i: estadísticas
+  // k / espacio: pausa · f: pantalla completa · m: silencio · c: subtítulos · t: modo cine · i: estadísticas · r: bucle
   // ← →: 5 s · j l: 10 s · < >: velocidad · + -: tamaño de subtítulos · 0–9: saltar a 0 %–90 %
   const keys = (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return false;
@@ -1055,6 +1080,7 @@ function setupPlayer(v, next, tok) {
     else if (k === "m") toggleMute();
     else if (k === "c") toggleCc();
     else if (k === "i") toggleStats();
+    else if (k === "r") toggleLoop();
     else if (k === "+" || k === "=" || k === "-") stepCcSize(k === "-" ? -1 : 1);
     else if (k === "ArrowLeft" || k === "j") seekTo(pos() - (k === "j" ? 10 : 5));
     else if (k === "ArrowRight" || k === "l") seekTo(pos() + (k === "l" ? 10 : 5));
