@@ -356,6 +356,8 @@ input[type=range] { accent-color: var(--accent); }
 .pc-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 18px 8px 12px; border: 0; background: none; color: #fff; font: inherit; text-align: left; cursor: pointer; }
 .pc-item:hover, .pc-item:focus-visible { background: rgba(255, 255, 255, .1); outline: 0; }
 .pc-item i { width: 16px; visibility: hidden; }
+.pc-item small { display: block; margin-top: 1px; font-size: 11.5px; opacity: .6; }
+.pc-b[hidden] { display: none; }
 .pc-item.on i { visibility: visible; }
 .pc-note { max-width: 300px; margin: 0; padding: 2px 16px 10px; font-weight: 400; font-size: 13px; line-height: 1.45; color: rgba(255, 255, 255, .78); }
 .pc-note b { display: block; margin-bottom: 4px; font-weight: 700; color: #fff; }

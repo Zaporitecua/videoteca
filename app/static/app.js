@@ -766,6 +766,7 @@ function playerHtml(v, next) {
         <span class="pc-chap" id="pc-chap"></span>
         <span class="pc-sp"></span>
         ${b("loop", "repeat", ` title="${tr("pc.loop")}" aria-pressed="false"`)}
+        ${b("audio", "translate", ` title="${tr("pc.audio_tip")}" hidden`)}
         ${b("cc", "badge-cc", ` title="${tr("pc.cc")}"`)}
         <button type="button" class="pc-b pc-rate" data-pc="speed" title="${tr("pc.speed")}">1x</button>
         ${document.pictureInPictureEnabled ? b("pip", "pip", ` title="${tr("pc.pip")}"`) : ""}
@@ -784,6 +785,10 @@ function langName(code) {
     return n.charAt(0).toUpperCase() + n.slice(1);
   } catch { return code; }
 }
+// "Español · Latino", y abajo "AAC · 5.1"
+const audioLabel = (t) => [langName(t.lang) || tr("pc.audio_track", { n: t.n + 1 }), t.title].filter(Boolean).join(" · ");
+const audioDetail = (t) => [codec(t.codec), { 1: tr("pc.mono"), 2: tr("pc.stereo"), 6: "5.1", 8: "7.1" }[t.channels] || (t.channels ? `${t.channels} ch` : "")]
+  .filter(Boolean).join(" · ");
 const trackLabel = (t, i) => (t.title || langName(t.lang) || tr("pc.cc_track", { n: i + 1 })) + (t.forced ? ` ${tr("pc.cc_forced")}` : "");
 
 function setupPlayer(v, next, tok, chap) {
@@ -795,6 +800,10 @@ function setupPlayer(v, next, tok, chap) {
   const pcb = (k) => $(`[data-pc="${k}"]`, pc);
   const dur = v.duration || 0;
   let compat = false, offset = 0, lastSave = 0, scrub = null, lastPointer = "mouse", alive = true;
+  // Pistas de audio: el navegador solo toca la primera; para otra se usa el modo compatible con
+  // esa pista (?a=n). stayCompat: en compatible por otra razón (formato, error, a mano).
+  let audios = [], audioSel = null, stayCompat = !v.native;
+  const audioQ = () => (audioSel != null ? `&a=${audioSel}` : "");
   let pendingAt = null;     // a dónde va mientras el video recargado todavía no llega ahí
   const pos = () => pendingAt ?? (compat ? offset : 0) + (vid.currentTime || 0);
 
@@ -930,6 +939,9 @@ function setupPlayer(v, next, tok, chap) {
   const speedMenu = () => `<div class="pc-mh">${tr("pc.speed")}</div>` +
     RATES.map((r) => item(`data-rate="${r}"`, r === 1 ? tr("pc.normal") : `${r}x`, r === vid.playbackRate)).join("") +
     `<div class="pc-sep"></div>` + item(`data-stats="1"`, tr("pc.stats"), !statsEl.hidden);
+  const audioMenu = () => `<div class="pc-mh">${tr("pc.audio")}</div>` + audios.map((t) =>
+    `<button type="button" class="pc-item${t.n === (audioSel ?? 0) ? " on" : ""}" data-audio="${t.n}"><i class="bi bi-check2"></i>`
+    + `<span>${esc(audioLabel(t))}<small>${esc(audioDetail(t))}</small></span></button>`).join("");
   const ccMenu = () => `<div class="pc-mh">${tr("pc.cc").replace(/\s*\(.\)$/, "")}</div>` + (tracks.length
     ? item(`data-track="-1"`, tr("pc.cc_off"), !active) + tracks.map((t, i) => item(`data-track="${i}"`, trackLabel(t.info, i), active === t)).join("")
     : `<p class="pc-note"><b>${tr("pc.cc_none")}</b>${tr("pc.cc_hint")}</p>`)
@@ -943,6 +955,7 @@ function setupPlayer(v, next, tok, chap) {
     if (it.dataset.rate) setRate(+it.dataset.rate);
     if (it.dataset.track) chooseTrack(tracks[+it.dataset.track] || null);
     if (it.dataset.stats) toggleStats();
+    if (it.dataset.audio) chooseAudio(+it.dataset.audio);
     closeMenu();
   });
 
@@ -1097,13 +1110,14 @@ function setupPlayer(v, next, tok, chap) {
     // tras un clic con el mouse el botón suelta el foco, para que la barra espaciadora pause
     if (e.detail) e.target.closest("button")?.blur();
     const b = e.target.closest("[data-pc]");
-    if (!e.target.closest(".pc-menu") && !(b && (b.dataset.pc === "speed" || b.dataset.pc === "cc"))) closeMenu();
+    if (!e.target.closest(".pc-menu") && !(b && ["speed", "cc", "audio"].includes(b.dataset.pc))) closeMenu();
     if (!b) return;
     const k = b.dataset.pc;
     if (k === "play") togglePlay();
     else if (k === "mute") toggleMute();
     else if (k === "speed") openMenu("speed", speedMenu());
     else if (k === "cc") openMenu("cc", ccMenu());      // idioma y tamaño; la tecla c los prende y apaga directo
+    else if (k === "audio") openMenu("audio", audioMenu());
     else if (k === "pip") togglePip();
     else if (k === "fs") toggleFs();
     else if (k === "loop") toggleLoop();
@@ -1156,7 +1170,7 @@ function setupPlayer(v, next, tok, chap) {
       if (i) { box.classList.add("wait"); await sleep(Math.min(5000, 1000 * i)); }
       if (my !== gen || tok !== token) return;
       try {
-        const d = await api(`api/videos/${v.id}/seekpoint?t=${at}${after}`);
+        const d = await api(`api/videos/${v.id}/seekpoint?t=${at}${after}${audioQ()}`);
         start = d.start;
         if (d.t != null) at = d.t.toFixed(3);
       } catch { /* reintenta */ }
@@ -1165,7 +1179,7 @@ function setupPlayer(v, next, tok, chap) {
     if (start == null) { start = t; toast(tr("play.offset"), tr("play.offset_sub"), true); }
     offset = start;
     pendingAt = null;
-    vid.src = `media/${v.id}/compat?t=${at}`;
+    vid.src = `media/${v.id}/compat?t=${at}${audioQ()}`;
     paint();
     renderCues();
     if (play) vid.play().catch(() => {});
@@ -1190,6 +1204,7 @@ function setupPlayer(v, next, tok, chap) {
     if (tok !== token || !vid.getAttribute("src")) return;
     if (!compat) {
       toast(tr("play.format"), tr("play.format_sub"), false, "bi-magic");
+      stayCompat = true;
       startCompat(resumeAt);
     } else {
       toast(tr("play.fail"), tr("play.fail_sub"), true);
@@ -1211,8 +1226,23 @@ function setupPlayer(v, next, tok, chap) {
   });
   btn.addEventListener("click", () => {
     const t = pos();
+    stayCompat = !compat;
+    if (compat) audioSel = null;          // en nativo solo suena la primera pista
     compat ? startNative(t, !vid.paused) : startCompat(t, !vid.paused);
   });
+
+  // Cambiar de pista sigue desde donde ibas (copiando el video, desde el keyframe anterior: se
+  // repiten unos segundos). El idioma elegido se recuerda para los siguientes videos.
+  const chooseAudio = (n) => {
+    const t = audios[n];
+    if (!t) return;
+    store.set("vt.audiolang", t.lang || "");
+    if (n === (audioSel ?? 0)) return;
+    const at = pos(), play = !vid.paused;
+    audioSel = n || null;
+    if (audioSel == null && !stayCompat) startNative(at, play);
+    else startCompat(at, play);
+  };
 
   // Vigilante: si la reproducción se congela sin que la hayas pausado, vuelve a pedir el video
   // donde iba. Si siguen llegando datos (disco lento) solo espera: recargar tiraría lo que ya
@@ -1255,6 +1285,7 @@ function setupPlayer(v, next, tok, chap) {
     reloads++;
     if (!compat && jammed && ++jams >= 2) {
       toast(tr("play.stuck_many"), tr("play.stuck_many_sub"), false, "bi-magic");
+      stayCompat = true;
       startCompat(at);
     } else {
       toast(tr("play.stuck"), tr("play.stuck_sub", { t: fmtDur(at) }), false, "bi-arrow-repeat");
@@ -1284,7 +1315,7 @@ function setupPlayer(v, next, tok, chap) {
     statsEl.innerHTML = `<div class="pst-h">${tr("ps.title")}<button type="button" class="pst-x" title="${tr("ps.close")}"><i class="bi bi-x-lg"></i></button></div>`
       + row("ps.mode", esc(mode))
       + row("ps.video", esc([vid.videoWidth ? `${vid.videoWidth}×${vid.videoHeight}` : "", v.vcodec ? codec(v.vcodec) : "", fps ? `${+fps.toFixed(3)} fps` : ""].filter(Boolean).join(" · ")))
-      + row("ps.audio", v.acodec ? esc(codec(v.acodec)) : "")
+      + row("ps.audio", audios[audioSel ?? 0] ? esc(`${audioLabel(audios[audioSel ?? 0])} · ${audioDetail(audios[audioSel ?? 0])}`) : v.acodec ? esc(codec(v.acodec)) : "")
       + row("ps.screen", hz ? `${hz} Hz${cadence}` : "…")
       + row("ps.frames", q ? tr("ps.frames_v", { d: q.droppedVideoFrames, n: q.totalVideoFrames, l: q.droppedVideoFrames - drops[0][1] }) : "")
       + row("ps.buffer", tr("ps.buffer_v", { s: ahead.toFixed(1) }) + (running && now - dataAt > 3000 && ahead < 2 ? ` · ${tr("ps.nodata")}` : ""))
@@ -1396,7 +1427,26 @@ function setupPlayer(v, next, tok, chap) {
   if (resumeAt) toast(tr("play.resume", { t: fmtDur(resumeAt) }), tr("play.resume_sub"), false, "bi-skip-forward");
   syncPlay();
   paint();
-  v.native ? startNative(resumeAt) : startCompat(resumeAt);
+  const audioReady = api(`api/videos/${v.id}/audio`).then((d) => d.tracks || []).catch(() => []);
+  audioReady.then((list) => {
+    if (tok !== token) return;
+    audios = list;
+    pcb("audio").hidden = audios.length < 2;
+  });
+  const begin = (n) => {
+    audioSel = n || null;
+    v.native && audioSel == null ? startNative(resumeAt) : startCompat(resumeAt);
+  };
+  const prefLang = store.get("vt.audiolang", "");
+  if (!prefLang) begin(0);
+  else {
+    Promise.race([audioReady, sleep(2000).then(() => [])]).then((list) => {
+      if (tok !== token) return;
+      const hit = list.length > 1 ? list.find((t) => t.lang === prefLang) : null;
+      begin(hit ? hit.n : 0);
+      if (hit?.n) toast(tr("pc.audio_auto", { name: audioLabel(hit) }), tr("pc.audio_auto_sub"), false, "bi-translate");
+    });
+  }
 
   cleanup = () => {
     clearInterval(watchdog);

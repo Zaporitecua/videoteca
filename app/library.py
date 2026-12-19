@@ -179,6 +179,7 @@ class Library:
         self.frame_sem = threading.Semaphore(2)
         self._fp_locks = defaultdict(threading.Lock)
         self._file_chapters = {}    # huella -> capítulos que trae el archivo (no cambian)
+        self._audio = {}            # huella -> pistas de audio del archivo
 
     # ------------------------------------------------------------- base de datos
     def _db(self):
@@ -602,6 +603,30 @@ class Library:
         self._file_chapters[fp] = res
         return res
 
+    # ------------------------------------------------------------ pistas de audio
+    def audio_tracks(self, r):
+        """Pistas de audio en el orden del archivo (n es la del -map 0:a:n). El navegador solo
+        sabe tocar la primera; las demás van por el modo compatible."""
+        fp = r["fp"]
+        if fp in self._audio:
+            return self._audio[fp]
+        try:
+            out = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                 "stream=codec_name,channels:stream_tags=language,title:stream_disposition=default",
+                 "-of", "json", str(self.path_of(r))], capture_output=True, timeout=30).stdout
+            streams = json.loads(out or b"{}").get("streams") or []
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            return []
+        tracks = []
+        for n, s in enumerate(streams):
+            tags = {k.lower(): v for k, v in (s.get("tags") or {}).items()}
+            tracks.append({"n": n, "lang": tags.get("language", ""), "title": tags.get("title", ""),
+                           "codec": s.get("codec_name") or "", "channels": s.get("channels") or 0,
+                           "default": bool((s.get("disposition") or {}).get("default"))})
+        self._audio[fp] = tracks
+        return tracks
+
     def chapters(self, r):
         """(capítulos, de dónde salen): los que guardaste tú, o si no, los del archivo."""
         got = self._q("SELECT data FROM chapters WHERE fp=?", (r["fp"],))
@@ -751,7 +776,7 @@ class Library:
         return out
 
     # ------------------------------------------------------------- modo compatible
-    def compat_start(self, r, t):
+    def compat_start(self, r, t, audio=None):
         """En qué instante del archivo cae el segundo 0 del modo compatible pedido en t.
 
         Copiando el video solo se puede empezar en un keyframe (hasta varios segundos antes
@@ -764,7 +789,7 @@ class Library:
         if t <= 0 or r["vindex"] is None or r["vcodec"] not in COPY_V:
             return max(0.0, t)
         try:
-            p = subprocess.run(self.compat_cmd(r, t, probe=True), capture_output=True, text=True, timeout=60)
+            p = subprocess.run(self.compat_cmd(r, t, probe=True, audio=audio), capture_output=True, text=True, timeout=60)
         except (subprocess.TimeoutExpired, OSError):
             return None
         tb, first = {}, {}
@@ -814,11 +839,12 @@ class Library:
                 best = pts
         return best
 
-    def compat_cmd(self, r, t, probe=False):
+    def compat_cmd(self, r, t, probe=False, audio=None):
         """ffmpeg que convierte al vuelo a MP4 fragmentado lo que el navegador no reproduce.
         Con probe=True, el mismo comando pero solo medio segundo, con los tiempos del archivo
-        y la lista de paquetes en texto (lo usa compat_start)."""
-        vc, ac = r["vcodec"], r["acodec"]
+        y la lista de paquetes en texto (lo usa compat_start).
+        audio: una pista de audio_tracks(); sin ella va la primera, la que tocaría el navegador."""
+        vc, ac = r["vcodec"], (audio["codec"] if audio else r["acodec"])
         copy_v = r["vindex"] is not None and vc in COPY_V
         cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error"]
         if probe:
@@ -841,7 +867,8 @@ class Library:
                 cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-bf", "0", "-pix_fmt", "yuv420p",
                         "-vf", "scale='min(1920,iw)':-2"]
         if ac:
-            cmd += ["-map", "0:a:0"] + (["-c:a", "copy"] if ac in COPY_A else ["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
+            cmd += ["-map", f"0:a:{audio['n'] if audio else 0}"] + (
+                ["-c:a", "copy"] if ac in COPY_A else ["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
         if probe:
             return cmd + ["-avoid_negative_ts", "disabled", "-f", "framecrc", "-"]
         cmd += ["-avoid_negative_ts", "make_zero", "-movflags", "frag_keyframe+empty_moov+default_base_moof",

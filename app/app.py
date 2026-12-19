@@ -571,14 +571,15 @@ def seekpoint(vid):
     r = get_row(vid)
     t = max(0.0, as_float(request.args.get("t"), 0.0))
     after = as_float(request.args.get("after"))
-    start = lib.compat_start(r, t)
+    audio = audio_param(r)
+    start = lib.compat_start(r, t, audio)
     # Salto hacia adelante que caería en el keyframe de donde ya ibas (copiando el video solo
     # se puede empezar en uno): se va al siguiente, para que adelantar siempre adelante.
     if start is not None and after is not None and t > after and start <= after + 0.5:
         nk = lib.next_keyframe(r, t)
         if nk is not None:
             t = round(nk, 3)
-            start = lib.compat_start(r, t)
+            start = lib.compat_start(r, t, audio)
     if start is None:   # app.js reintenta; adivinar desfasaría los subtítulos
         return jsonify(error="seekpoint"), 503
     return jsonify(start=round(start, 3), t=round(t, 3))
@@ -595,7 +596,7 @@ def api_playing():
 def media_compat(vid):
     r = get_row(vid)
     t = max(0.0, as_float(request.args.get("t"), 0.0))
-    proc = subprocess.Popen(lib.compat_cmd(r, t), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(lib.compat_cmd(r, t, audio=audio_param(r)), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def stream():
         try:
@@ -611,6 +612,23 @@ def media_compat(vid):
 
     return Response(stream(), mimetype="video/mp4", direct_passthrough=True,
                     headers={"Cache-Control": "no-store"})
+
+
+# --------------------------------------------------------------- pistas de audio
+def audio_param(r):
+    """?a=n: la pista de audio elegida (n de audio_tracks); sin a, la primera."""
+    n = request.args.get("a")
+    if n is None:
+        return None
+    tracks = lib.audio_tracks(r)
+    if not n.isdigit() or int(n) >= len(tracks):
+        abort(400)
+    return tracks[int(n)]
+
+
+@app.get("/api/videos/<vid>/audio")
+def api_audio(vid):
+    return jsonify(tracks=lib.audio_tracks(get_row(vid)))
 
 
 # ------------------------------------------------------------------- subtítulos
