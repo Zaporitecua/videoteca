@@ -318,7 +318,11 @@ async function findResume() {
 }
 function resumeCard(r) {
   const v = r.v, pct = v.duration && r.at ? Math.min(100, (r.at / v.duration) * 100) : 0;
-  const where = v.folder ? v.folder.split("/").map(esc).join(SL) : tr("home");
+  // la carpeta (y las de arriba) se abren desde aquí, por si quieres ver otro de ahí
+  let acc = "";
+  const where = (v.folder ? v.folder.split("/") : [])
+    .map((part) => { acc = acc ? `${acc}/${part}` : part; return `<a href="${folderHref(acc)}" title="${tr("resume.open_folder")}">${esc(part)}</a>`; })
+    .join(SL) || tr("home");
   const when = ago(r.when / 1000);
   const line = r.after ? tr("resume.next", { title: r.after.title, when })
     : tr("resume.left", { t: fmtDur(r.at), d: fmtDur(v.duration), when });
@@ -332,7 +336,7 @@ function resumeCard(r) {
         <span class="rplay"><i class="bi bi-play-fill"></i></span>
       </a>
       <div class="rinfo">
-        <p class="eyebrow">${where}</p>
+        <p class="eyebrow rwhere"><i class="bi bi-folder2"></i>${where}</p>
         <a class="rtitle" href="#/v/${v.id}">${esc(v.title)}</a>
         <p class="rline">${esc(line)}</p>
         <div class="chips">
