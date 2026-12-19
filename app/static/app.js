@@ -187,6 +187,8 @@ function clearProgress() {
   store.set("vt.progress", progress);
   $$(".watched").forEach((el) => el.remove());
   $$("[data-clear-progress]").forEach((el) => el.remove());
+  resumeHtml = "";
+  $("#resume")?.replaceChildren();
   toast(tr("progress.cleared"), tr("progress.cleared_sub", { videos: tn("n_videos", n) }), false, "bi-eraser");
   return true;
 }
@@ -294,6 +296,60 @@ function setupNeeded(msg) {
     </section>` + footer();
 }
 
+// ------------------------------------------------------- seguir viendo ---
+// En la página principal, el último video que dejaste a medias para seguirlo sin buscarlo. Si
+// lo terminaste, el que sigue en su carpeta (el siguiente capítulo). El avance vive en este
+// navegador, igual que la barrita roja de las miniaturas.
+let resumeHtml = "";
+async function findResume() {
+  const recent = Object.entries(progress).sort((a, b) => b[1][2] - a[1][2]).slice(0, 6);
+  for (const [id, p] of recent) {
+    let data;
+    try { data = await api(`api/videos/${id}`); } catch { continue; }      // ya no está
+    const v = data.video;
+    if (!v.readable) continue;
+    if (watchedPct(v) < 100) return { v, at: p[0], when: p[2] };
+    const sibs = sortVideos(data.siblings, store.get("vt.sort", "name"));
+    const next = sibs.slice(sibs.findIndex((s) => s.id === v.id) + 1).find((s) => s.readable && watchedPct(s) < 100);
+    if (next) return { v: next, after: v, at: progress[next.id]?.[0] || 0, when: p[2] };
+    // era el último de su carpeta: se busca en lo que viste antes
+  }
+  return null;
+}
+function resumeCard(r) {
+  const v = r.v, pct = v.duration && r.at ? Math.min(100, (r.at / v.duration) * 100) : 0;
+  const where = v.folder ? v.folder.split("/").map(esc).join(SL) : tr("home");
+  const when = ago(r.when / 1000);
+  const line = r.after ? tr("resume.next", { title: r.after.title, when })
+    : tr("resume.left", { t: fmtDur(r.at), d: fmtDur(v.duration), when });
+  return `${section(tr(r.after ? "resume.title_next" : "resume.title"), 1).replace(/<span class="n">.*?<\/span>/, "")}
+    <div class="resume" data-key="${v.id}:${r.when}">
+      <a class="thumb rthumb" href="#/v/${v.id}" title="${esc(v.title)}">
+        <div class="ph"><i class="bi ${v.has_video ? "bi-film" : "bi-music-note-beamed"}"></i></div>
+        <img data-src="${thumbUrl(v)}" data-id="${v.id}" decoding="async" alt="">
+        ${v.duration ? `<span class="dur">${fmtDur(v.duration)}</span>` : ""}
+        ${pct ? `<div class="watched"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}
+        <span class="rplay"><i class="bi bi-play-fill"></i></span>
+      </a>
+      <div class="rinfo">
+        <p class="eyebrow">${where}</p>
+        <a class="rtitle" href="#/v/${v.id}">${esc(v.title)}</a>
+        <p class="rline">${esc(line)}</p>
+        <div class="chips">
+          <a class="chip on" href="#/v/${v.id}">${tr(r.after ? "resume.watch" : "resume.continue")}</a>
+          <button type="button" class="chip plain" data-resume-off title="${tr("resume.hide_tip")}">${tr("resume.hide")}</button>
+        </div>
+      </div>
+    </div>`;
+}
+function bindResume() {
+  $("[data-resume-off]")?.addEventListener("click", () => {
+    store.set("vt.resume_off", $(".resume").dataset.key);       // vuelve a salir cuando veas otro
+    resumeHtml = "";
+    $("#resume")?.replaceChildren();
+  });
+}
+
 function showBrowse(path, tok) {
   view.innerHTML = loading();
   let last = "", timer = null;
@@ -341,6 +397,7 @@ function showBrowse(path, tok) {
           ${progressCount() ? `<button type="button" class="chip plain" data-clear-progress title="${tr("browse.clear_tip")}"><i class="bi bi-eraser"></i> ${tr("browse.clear")}</button>` : ""}
         </div>
       </section>`;
+    if (!path) html += `<div id="resume">${resumeHtml}</div>`;
     if (data.folders.length) {
       html += section(tr("browse.folders"), data.folders.length) + `<div class="grid">${data.folders.map(folderCard).join("")}</div>`;
     }
@@ -352,6 +409,7 @@ function showBrowse(path, tok) {
     view.innerHTML = html + footer();
     $$("[data-sort]").forEach((b) => b.addEventListener("click", () => { store.set("vt.sort", b.dataset.sort); last = ""; render(data); }));
     $("#rec")?.addEventListener("click", () => { store.set("vt.rec", !rec()); last = ""; load(); });
+    bindResume();
     $("#phrase")?.addEventListener("click", (e) => {
       const el = e.currentTarget;
       el.classList.add("swap");
@@ -363,6 +421,17 @@ function showBrowse(path, tok) {
   cleanup = () => clearTimeout(timer);
   document.title = path ? `${path.split("/").pop()} · ${NAME}` : NAME;
   load();
+  if (!path) {
+    resumeHtml = "";
+    if (progressCount()) {
+      findResume().then((r) => {
+        if (tok !== token || !r || store.get("vt.resume_off", "") === `${r.v.id}:${r.when}`) return;
+        resumeHtml = resumeCard(r);
+        const el = $("#resume");
+        if (el) { el.innerHTML = resumeHtml; bindResume(); }
+      }).catch(() => {});
+    }
+  }
 }
 
 // ------------------------------------------------------------ búsqueda ---
