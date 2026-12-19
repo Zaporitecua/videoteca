@@ -323,6 +323,22 @@ input[type=range] { accent-color: var(--accent); }
 .pc-buf, .pc-done { position: absolute; top: 0; bottom: 0; left: 0; width: 0; }
 .pc-buf { background: rgba(255, 255, 255, .38); }
 .pc-done { background: var(--accent); }
+.pc-marks i { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1.5px; background: rgba(12, 10, 12, .8); }  /* capítulos */
+.pc-chap { flex: 0 1 auto; min-width: 0; max-width: 34%; margin-left: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 500 13px var(--text); opacity: .88; }
+.pc-chap::before { content: "·"; margin-right: 8px; }
+.pc-chap:empty { display: none; }
+/* nombre del capítulo recién marcado (b), dentro del reproductor para que sirva en pantalla completa */
+.pmark {
+  position: absolute; left: 16px; bottom: 72px; z-index: 5; display: flex; align-items: center; gap: 10px;
+  width: min(480px, calc(100% - 32px)); padding: 8px 14px; border-radius: 12px; background: rgba(15, 12, 14, .9); color: #fff;
+}
+.pmark[hidden] { display: none; }
+.pmark .bi { color: var(--accent); }
+.pmark-t { font: 700 13px var(--text); font-variant-numeric: tabular-nums; }
+.pmark input { flex: 1; min-width: 0; padding: 6px 2px; border: 0; border-bottom: 1px solid rgba(255, 255, 255, .3); border-radius: 0; background: none; color: #fff; font: 400 15px var(--text); outline: none; }
+.pmark input::placeholder { color: rgba(255, 255, 255, .5); font-style: italic; }
+.pmark input:focus { border-bottom-color: var(--accent); }
+.pmark small { font-size: 11.5px; color: rgba(255, 255, 255, .6); white-space: nowrap; }
 .pc-knob { position: absolute; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: var(--accent); transform: scale(0); transition: transform .12s; }
 .pc-seek:hover .pc-knob, .pc-seek.drag .pc-knob { transform: scale(1); }
 .pc-tip {
@@ -394,6 +410,50 @@ input[type=range] { accent-color: var(--accent); }
 .wtitle { margin: 26px 0 0; font-size: clamp(24px, 2.4vw, 34px); font-weight: 800; line-height: 1.18; letter-spacing: -.015em; word-break: break-word; }
 .wbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 18px; }
 .wbar .chips { margin: 0; }
+
+/* capítulos, debajo del título */
+.chaps { margin: 34px 0 0; padding: 22px 0 0; border-top: 1px solid var(--line); }
+.chaps-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
+.chaps-head h3 { margin: 0; font-size: 12px; font-weight: 700; letter-spacing: .3em; }
+.chaps-head .n { margin-left: 6px; font-weight: 400; color: var(--muted); letter-spacing: .1em; }
+.chaps-head .src { margin-left: 12px; font-weight: 400; letter-spacing: .12em; color: var(--muted); }
+.chaps-head .chips { margin: 0; }
+.chaps .chip.open { border-color: var(--ink-2); color: var(--ink); }
+.ch-list { margin: 12px -8px 0; padding: 0; list-style: none; }
+.ch { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 10px; }
+.ch:hover, .ch:focus-within { background: var(--surface); }
+.ch.flash { animation: chflash 1.2s ease-out; }
+@keyframes chflash { from { background: color-mix(in srgb, var(--accent) 22%, transparent); } }
+.ch-t {
+  display: flex; align-items: center; gap: 8px; min-width: 78px; padding: 7px 10px 7px 4px; border: 0; border-radius: 8px; background: none;
+  color: var(--ink-2); font: 700 13px var(--text); font-variant-numeric: tabular-nums; text-align: left; cursor: pointer;
+}
+.ch-t::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); opacity: .4; }
+.ch-t:hover, .ch.now .ch-t { color: var(--accent); }
+.ch.now .ch-t::before { background: var(--accent); opacity: 1; }
+.ch-name { width: 100%; padding: 6px 6px; border: 0; border-bottom: 1px solid transparent; border-radius: 0; background: none; color: var(--ink); font: 400 15px var(--text); }
+.ch-name::placeholder { color: var(--muted); font-style: italic; }
+.ch-name:focus { outline: none; border-bottom-color: var(--accent); }
+.ch-b { width: 32px; height: 32px; border: 0; border-radius: 8px; background: none; color: var(--muted); cursor: pointer; opacity: 0; transition: opacity .12s; }
+.ch:hover .ch-b, .ch:focus-within .ch-b, .ch-b:focus-visible { opacity: 1; }
+.ch-b:hover { color: var(--ink); background: var(--surface-2); }
+@media (hover: none) { .ch-b { opacity: .75; } }
+.ch-empty { margin: 14px 0 0; max-width: 640px; font-size: 14.5px; font-weight: 300; line-height: 1.7; color: var(--ink-2); }
+.ch-empty b { font-weight: 700; color: var(--ink); }
+.ch-pastebox { margin-top: 14px; }
+.ch-pastebox textarea {
+  display: block; width: 100%; min-height: 128px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--surface); color: var(--ink); font: 400 14px/1.65 var(--text); resize: vertical;
+}
+.ch-pastebox textarea:focus { outline: none; border-color: var(--ink-2); }
+.ch-pasteact { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.ch-pasteact small { flex: 1; min-width: 220px; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+.ch-repl { display: inline-flex; align-items: center; gap: 6px; margin-right: 6px; font-size: 13px; color: var(--ink-2); cursor: pointer; }
+.ch-repl[hidden] { display: none; }
+.ch-repl input { accent-color: var(--accent); }
+.chaps .chip:disabled { opacity: .45; cursor: default; }
+.ch-reset { margin-top: 10px; padding: 0; border: 0; background: none; color: var(--muted); font: 400 13px var(--text); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.ch-reset:hover { color: var(--ink); }
 
 .specs { margin: 34px 0 0; padding: 22px 0 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px 40px; }
 .specs ul { margin: 0; padding: 0; list-style: none; font-size: 15px; font-weight: 300; line-height: 1.85; color: var(--ink-2); }
@@ -589,6 +649,10 @@ input[type=range] { accent-color: var(--accent); }
   .pc-b { width: 36px; height: 36px; font-size: 18px; }
   .pc-vr { display: none; }
   .pc-time { margin-left: 4px; font-size: 12px; }
+  .pc-chap, .pmark small { display: none; }
+  .ch-pasteact small { flex-basis: 100%; }
+  .ch-pasteact .chip { flex: 1; justify-content: center; }
+  .pmark { bottom: 56px; left: 10px; width: calc(100% - 20px); }
   .pc-rate { min-width: 36px; padding: 0 6px; font-size: 12.5px; }
   .player.ui .psubs { bottom: 62px; }
   .pc-menu { bottom: 46px; right: 8px; min-width: 180px; padding: 4px 0; }

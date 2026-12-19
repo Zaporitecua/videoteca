@@ -161,6 +161,7 @@ class Library:
               fp TEXT PRIMARY KEY, title TEXT, thumb_mode TEXT, thumb_time REAL,
               ver INTEGER DEFAULT 0, updated REAL);
             CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE IF NOT EXISTS chapters(fp TEXT PRIMARY KEY, data TEXT NOT NULL, updated REAL);
         """)
 
         self.q = queue.Queue()      # archivos por analizar (ffprobe + huella)
@@ -177,6 +178,7 @@ class Library:
         self.thumb_sem = threading.Semaphore(self.jobs)
         self.frame_sem = threading.Semaphore(2)
         self._fp_locks = defaultdict(threading.Lock)
+        self._file_chapters = {}    # huella -> capítulos que trae el archivo (no cambian)
 
     # ------------------------------------------------------------- base de datos
     def _db(self):
@@ -571,6 +573,53 @@ class Library:
                 if p.name != "upload.jpg" and p != keep:
                     p.unlink(missing_ok=True)
         return r
+
+    # ----------------------------------------------------------------- capítulos
+    def file_chapters(self, r):
+        """Capítulos que ya trae el archivo (yt-dlp los mete con --embed-chapters)."""
+        fp = r["fp"]
+        if fp in self._file_chapters:
+            return self._file_chapters[fp]
+        try:
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_chapters", "-show_entries", "format=start_time",
+                                  "-of", "json", str(self.path_of(r))], capture_output=True, timeout=30).stdout
+            data = json.loads(out or b"{}")
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            return []
+        try:
+            t0 = float((data.get("format") or {}).get("start_time") or 0)
+        except ValueError:
+            t0 = 0.0
+        found = {}
+        for ch in data.get("chapters") or []:
+            try:
+                at = round(max(0.0, float(ch.get("start_time")) - t0), 1)
+            except (TypeError, ValueError):
+                continue
+            title = re.sub(r"\s+", " ", str((ch.get("tags") or {}).get("title") or "")).strip()[:200]
+            found[at] = title
+        res = [{"t": k, "title": v} for k, v in sorted(found.items())]
+        self._file_chapters[fp] = res
+        return res
+
+    def chapters(self, r):
+        """(capítulos, de dónde salen): los que guardaste tú, o si no, los del archivo."""
+        got = self._q("SELECT data FROM chapters WHERE fp=?", (r["fp"],))
+        if got:
+            try:
+                return json.loads(got[0]["data"]), "custom"
+            except ValueError:
+                pass
+        found = self.file_chapters(r)
+        return found, ("file" if found else None)
+
+    def set_chapters(self, fp, items):
+        if items is None:
+            self._w("DELETE FROM chapters WHERE fp=?", (fp,))
+        else:
+            self._w("INSERT INTO chapters(fp, data, updated) VALUES(?,?,?) "
+                    "ON CONFLICT(fp) DO UPDATE SET data=excluded.data, updated=excluded.updated",
+                    (fp, json.dumps(items, ensure_ascii=False), time.time()))
 
     def save_upload(self, fp, src_path):
         d = self.thumbs / fp

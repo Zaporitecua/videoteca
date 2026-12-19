@@ -427,6 +427,7 @@ async function showWatch(id, tok) {
           <a class="chip plain" href="download/${v.id}" title="${tr("watch.download_tip")}"><i class="bi bi-download"></i></a>
         </div>
       </div>
+      ${v.readable ? chaptersHtml() : ""}
 
       <div class="specs">
         <ul>${specs}</ul>
@@ -464,7 +465,237 @@ async function showWatch(id, tok) {
     if (!d || tok !== token) return;
     patchVideo(d.video);
   };
-  if (v.readable) setupPlayer(v, next, tok);
+  if (v.readable) {
+    const chap = chapterStore(v, tok);
+    setupChapterPanel(chap);
+    setupPlayer(v, next, tok, chap);
+    chap.load();
+  }
+}
+
+// ------------------------------------------------------------------ capítulos
+// Marcas con nombre dentro de un video para saltar rápido, como los capítulos de YouTube pero
+// sin escribirlos a mano en una descripción: b marca el momento y pide el nombre ahí mismo.
+// Se guardan en el servidor por huella del video, así que siguen al archivo aunque lo muevas.
+const chapIndex = (list, t) => {             // el capítulo en el que cae t (-1 antes del primero)
+  let lo = 0, hi = list.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (list[m].t <= t + 0.05) lo = m + 1; else hi = m; }
+  return lo - 1;
+};
+const chapName = (list, i) => list[i]?.title || tr("ch.unnamed", { n: i + 1 });
+function normChapters(list) {                // ordenados, a una décima, sin dos en el mismo punto
+  const by = new Map();
+  for (const c of list) by.set(Math.round(Math.max(0, +c.t || 0) * 10) / 10, String(c.title || "").trim());
+  return [...by].sort((a, b) => a[0] - b[0]).map(([t, title]) => ({ t, title }));
+}
+// Capítulos copiados de YouTube. Sirven los dos formatos en que se copian de ahí:
+// - de la descripción, tiempo y nombre en el mismo renglón: "0:00 Intro", "1:02:03 - Final",
+//   "(12:05) Créditos", "Créditos 12:05", "00:00 - 01:23 Intro" (un rango toma el inicio)
+// - de la lista de capítulos de al lado del video, nombre y tiempo en renglones separados:
+//   "Intro" / "0:00" / "La pelea" / "1:23" (o al revés: el tiempo primero y luego el nombre)
+const CH_TIME = /(?:^|[^\d:])((?:\d{1,2}:)?\d{1,2}:\d{2})(?![\d:])/;
+const CH_SEP = /^[\s\-–—•*·|:.,)\]([]+|[\s\-–—•*·|:.,([)\]]+$/g;
+const chapTitle = (s) => s.replace(CH_SEP, "").replace(/^((?:\d{1,2}:)?\d{1,2}:\d{2})(?![\d:])/, "")
+  .replace(CH_SEP, "").replace(/\s+/g, " ").trim();
+function parseChapters(text) {
+  const out = [];
+  let loose = "", waiting = null;   // texto sin tiempo que puede ser el nombre del siguiente / capítulo sin nombre
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = line.match(CH_TIME);
+    const parts = m ? m[1].split(":").map(Number) : [];
+    if (!m || parts.slice(1).some((x) => x > 59)) {
+      if (waiting) { waiting.title = chapTitle(line); waiting = null; } else loose = chapTitle(line);
+      continue;
+    }
+    const at = m.index + m[0].length - m[1].length;
+    const c = { t: parts.reduce((a, x) => a * 60 + x, 0), title: chapTitle(`${line.slice(0, at)} ${line.slice(at + m[1].length)}`) };
+    if (c.title) waiting = null;
+    else if (loose) c.title = loose;
+    else waiting = c;
+    loose = "";
+    out.push(c);
+  }
+  return out;
+}
+
+// Lo comparten el reproductor (marcas, b, Ctrl+← →) y el panel de abajo (la lista).
+function chapterStore(v, tok) {
+  const s = { list: [], source: null, file: 0, cur: -1 };
+  const subs = [], curSubs = [];
+  let saveT = null;
+  const emit = (why) => subs.forEach((f) => f(why));
+  const apply = (d) => {
+    s.list = normChapters(d.chapters || []);
+    s.source = d.source;
+    s.file = d.file || 0;
+    emit("load");
+  };
+  s.on = (f) => subs.push(f);
+  s.onCur = (f) => curSubs.push(f);
+  s.at = (t) => chapIndex(s.list, t);
+  s.name = (i) => chapName(s.list, i);
+  s.setCur = (i) => { if (i !== s.cur) { s.cur = i; curSubs.forEach((f) => f(i)); } };
+  s.load = async () => {
+    const d = await api(`api/videos/${v.id}/chapters`).catch(() => null);
+    if (d && tok === token) apply(d);
+  };
+  // why = "title" cuando solo cambió un nombre: el panel no se redibuja (perdería el foco)
+  s.set = (list, why = "edit") => {
+    s.list = normChapters(list);
+    s.source = "custom";
+    emit(why);
+    clearTimeout(saveT);
+    saveT = setTimeout(() => {
+      api(`api/videos/${v.id}/chapters`, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chapters: s.list }),
+      }).then((d) => { if (tok === token) s.file = d.file || 0; })
+        .catch((e) => toast(tr("ch.save_fail"), e.message, true));
+    }, 400);
+  };
+  s.reset = async () => {
+    try {
+      const d = await api(`api/videos/${v.id}/chapters`, { method: "DELETE" });
+      if (tok === token) apply(d);
+    } catch (e) { toast(tr("ch.save_fail"), e.message, true); }
+  };
+  return s;
+}
+
+function chaptersHtml() {
+  return `<section class="chaps" id="chaps">
+      <div class="chaps-head">
+        <h3>${tr("ch.title")}<span class="n" id="ch-n">00</span><span class="src" id="ch-src"></span></h3>
+        <div class="chips">
+          <button type="button" class="chip on" id="ch-add" title="${tr("ch.add_tip")}">${tr("ch.add")}</button>
+          <button type="button" class="chip" id="ch-paste" title="${tr("ch.paste_tip")}">${tr("ch.paste")}</button>
+          <button type="button" class="chip plain" id="ch-copy" title="${tr("ch.copy_tip")}" hidden><i class="bi bi-clipboard"></i></button>
+        </div>
+      </div>
+      <div class="ch-pastebox" id="ch-pastebox" hidden>
+        <textarea id="ch-text" rows="5" spellcheck="false" placeholder="${esc(tr("ch.paste_ph"))}"></textarea>
+        <div class="ch-pasteact">
+          <small>${tr("ch.paste_hint")}</small>
+          <label class="ch-repl" id="ch-repl" hidden><input type="checkbox" id="ch-replace"> <span></span></label>
+          <button type="button" class="chip plain" id="ch-cancel">${tr("ch.cancel")}</button>
+          <button type="button" class="chip on" id="ch-import" disabled>${tr("ch.import")}</button>
+        </div>
+      </div>
+      <ol class="ch-list" id="ch-list"></ol>
+      <p class="ch-empty" id="ch-empty" hidden>${tr("ch.empty")}</p>
+      <button type="button" class="ch-reset" id="ch-reset" hidden></button>
+    </section>`;
+}
+
+function setupChapterPanel(s) {
+  const list = $("#ch-list"), box = $("#ch-pastebox"), text = $("#ch-text");
+  const head = () => {
+    const L = s.list;
+    $("#ch-n").textContent = String(L.length).padStart(2, "0");
+    $("#ch-src").textContent = s.source === "file" && L.length ? tr("ch.from_file") : "";
+    $("#ch-copy").hidden = !L.length;
+    $("#ch-empty").hidden = !!L.length;
+    const reset = $("#ch-reset");
+    reset.hidden = !(s.source === "custom" && s.file > 0);
+    reset.textContent = tr("ch.use_file", { n: s.file });
+  };
+  const render = () => {
+    const L = s.list;
+    head();
+    list.innerHTML = L.map((c, i) => `<li class="ch${i === s.cur ? " now" : ""}" data-i="${i}">
+        <button type="button" class="ch-t" title="${tr("ch.go", { t: fmtDur(c.t) })}">${fmtDur(c.t)}</button>
+        <input class="ch-name" value="${esc(c.title)}" placeholder="${esc(chapName(L, i))}" maxlength="200" aria-label="${tr("ch.name_aria", { t: fmtDur(c.t) })}">
+        <button type="button" class="ch-b" data-act="now" title="${tr("ch.now")}"><i class="bi bi-crosshair"></i></button>
+        <button type="button" class="ch-b" data-act="del" title="${tr("ch.del")}"><i class="bi bi-x-lg"></i></button>
+      </li>`).join("");
+  };
+  const flash = (t) => {
+    const i = s.list.findIndex((c) => c.t === t);
+    const li = list.children[i];
+    if (li) { li.classList.remove("flash"); void li.offsetWidth; li.classList.add("flash"); }
+  };
+  s.on((why) => (why === "title" ? head() : render()));
+  s.onCur((i) => [...list.children].forEach((li, j) => li.classList.toggle("now", j === i)));
+  render();
+
+  list.addEventListener("click", (e) => {
+    const li = e.target.closest(".ch");
+    if (!li) return;
+    const i = +li.dataset.i, c = s.list[i];
+    if (e.target.closest(".ch-t")) {
+      current?.seekTo(c.t);
+      const r = $("#pbox").getBoundingClientRect();     // si el video quedó fuera de vista, se regresa a él
+      if (r.bottom < 90 || r.top > innerHeight - 90) $("#pbox").scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    const act = e.target.closest(".ch-b")?.dataset.act;
+    if (act === "del") s.set(s.list.filter((_, j) => j !== i));
+    if (act === "now" && current) {
+      const t = Math.round(current.pos() * 10) / 10;
+      s.set(s.list.map((x, j) => (j === i ? { t, title: x.title } : x)));
+      flash(t);
+    }
+  });
+  list.addEventListener("change", (e) => {
+    if (!e.target.classList.contains("ch-name")) return;
+    const i = +e.target.closest(".ch").dataset.i;
+    s.set(s.list.map((x, j) => (j === i ? { t: x.t, title: e.target.value } : x)), "title");
+  });
+  list.addEventListener("keydown", (e) => {
+    if (!e.target.classList.contains("ch-name")) return;
+    if (e.key === "Enter") e.target.blur();
+    if (e.key === "Escape") { e.target.value = s.list[+e.target.closest(".ch").dataset.i]?.title || ""; e.target.blur(); }
+  });
+
+  $("#ch-add").addEventListener("click", () => current?.mark());
+  // Mientras pegas o escribes, el botón dice cuántos capítulos encontró.
+  const preview = () => {
+    const n = parseChapters(text.value).length;
+    const imp = $("#ch-import");
+    imp.textContent = n ? tn("ch.import_n", n) : tr("ch.import");
+    imp.disabled = !n && !text.value.trim();
+    const repl = $("#ch-repl");
+    repl.hidden = !s.list.length;
+    repl.querySelector("span").textContent = tn("ch.replace", s.list.length);
+  };
+  const togglePaste = (on) => {
+    box.hidden = !on;
+    $("#ch-paste").classList.toggle("open", on);
+    preview();
+    if (on) text.focus({ preventScroll: true });
+  };
+  text.addEventListener("input", preview);
+  $("#ch-paste").addEventListener("click", () => togglePaste(box.hidden));
+  $("#ch-cancel").addEventListener("click", () => togglePaste(false));
+  $("#ch-import").addEventListener("click", () => {
+    const found = parseChapters(text.value);
+    if (!found.length) { toast(tr("ch.none_found"), tr("ch.none_found_sub"), true); return; }
+    s.set($("#ch-replace").checked ? found : [...s.list, ...found]);
+    toast(tn("ch.imported", found.length), "", false, "bi-bookmark-check");
+    text.value = "";
+    $("#ch-replace").checked = false;
+    togglePaste(false);
+  });
+  // Ctrl+V en cualquier parte de la página del video (sin estar escribiendo en otro lado): si
+  // lo copiado trae tiempos, se abre el cuadro con eso para revisarlo antes de agregarlo.
+  const onPaste = (e) => {
+    if (!box.isConnected) { document.removeEventListener("paste", onPaste); return; }
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName)) return;
+    const got = e.clipboardData?.getData("text") || "";
+    if (!parseChapters(got).length) return;
+    e.preventDefault();
+    text.value = got;
+    togglePaste(true);
+    if (document.fullscreenElement) toast(tn("ch.pasted", parseChapters(got).length), tr("ch.pasted_sub"), false, "bi-clipboard-check");
+    else box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+  document.addEventListener("paste", onPaste);
+  $("#ch-copy").addEventListener("click", async () => {
+    const lines = s.list.map((c, i) => `${fmtDur(c.t)} ${chapName(s.list, i)}`).join("\n");
+    toast(await copyText(lines) ? tr("ch.copied") : tr("watch.copy_fail"), tn("ch.copied_sub", s.list.length), false, "bi-clipboard-check");
+  });
+  $("#ch-reset").addEventListener("click", () => s.reset());
 }
 
 // Modo cine (como en YouTube): el reproductor ocupa todo el ancho y la lista baja junto a la info.
@@ -515,10 +746,15 @@ function playerHtml(v, next) {
     <div class="psubs" id="psubs"></div>
     <div class="psubs top" id="psubs-top"></div>
     <div class="pstats" id="pstats" hidden></div>
+    <form class="pmark" id="pmark" hidden autocomplete="off">
+      <i class="bi bi-bookmark-fill"></i><span class="pmark-t" id="pmark-t"></span>
+      <input id="pmark-in" maxlength="200" aria-label="${tr("ch.name_ph")}">
+      <small>${tr("ch.mark_hint")}</small>
+    </form>
     <div class="pspin"><i class="bi bi-arrow-repeat spin"></i></div>
     <div class="pc" id="pc">
       <div class="pc-seek" id="pc-seek" aria-label="${tr("watch.position")}">
-        <div class="pc-rail"><i class="pc-buf" id="pc-buf"></i><i class="pc-done" id="pc-done"></i></div>
+        <div class="pc-rail"><i class="pc-buf" id="pc-buf"></i><i class="pc-done" id="pc-done"></i><span class="pc-marks" id="pc-marks"></span></div>
         <i class="pc-knob" id="pc-knob"></i><span class="pc-tip" id="pc-tip"></span>
       </div>
       <div class="pc-row">
@@ -527,6 +763,7 @@ function playerHtml(v, next) {
         <div class="pc-vol">${b("mute", "volume-up-fill")}
           <input type="range" class="pc-vr" id="pc-vr" min="0" max="1" step="0.05" aria-label="${tr("pc.volume")}"></div>
         <span class="pc-time" id="pc-time">0:00 / ${fmtDur(v.duration)}</span>
+        <span class="pc-chap" id="pc-chap"></span>
         <span class="pc-sp"></span>
         ${b("loop", "repeat", ` title="${tr("pc.loop")}" aria-pressed="false"`)}
         ${b("cc", "badge-cc", ` title="${tr("pc.cc")}"`)}
@@ -549,10 +786,11 @@ function langName(code) {
 }
 const trackLabel = (t, i) => (t.title || langName(t.lang) || tr("pc.cc_track", { n: i + 1 })) + (t.forced ? ` ${tr("pc.cc_forced")}` : "");
 
-function setupPlayer(v, next, tok) {
+function setupPlayer(v, next, tok, chap) {
   const vid = $("#player"), box = $("#pbox"), pc = $("#pc"), menu = $("#pc-menu"), btn = $("#w-compat");
   const seekEl = $("#pc-seek"), tip = $("#pc-tip"), vr = $("#pc-vr"), subsBox = $("#psubs"), subsTop = $("#psubs-top");
   const statsEl = $("#pstats");
+  const chapEl = $("#pc-chap"), marksEl = $("#pc-marks"), markForm = $("#pmark"), markIn = $("#pmark-in");
   const doneEl = $("#pc-done"), knobEl = $("#pc-knob"), timeEl = $("#pc-time"), bufEl = $("#pc-buf");
   const pcb = (k) => $(`[data-pc="${k}"]`, pc);
   const dur = v.duration || 0;
@@ -602,6 +840,10 @@ function setupPlayer(v, next, tok) {
     doneEl.style.width = `${f * 100}%`;
     knobEl.style.left = `${f * 100}%`;
     timeEl.textContent = `${fmtDur(t)} / ${fmtDur(dur)}`;
+    const ci = chap.at(t);
+    chap.setCur(ci);
+    const cname = ci >= 0 ? chap.name(ci) : "";
+    if (chapEl.textContent !== cname) chapEl.textContent = cname;
     let end = 0;
     const br = vid.buffered;
     for (let i = 0; i < br.length; i++) if (br.start(i) <= vid.currentTime + 1) end = Math.max(end, br.end(i));
@@ -627,7 +869,8 @@ function setupPlayer(v, next, tok) {
   seekEl.addEventListener("pointermove", (e) => {
     if (!dur) return;
     const r = seekEl.getBoundingClientRect(), t = tAt(e.clientX);
-    tip.textContent = fmtDur(t);
+    const ci = chap.at(t);
+    tip.textContent = ci >= 0 ? `${chap.name(ci)} · ${fmtDur(t)}` : fmtDur(t);
     const half = tip.offsetWidth / 2;
     tip.style.left = `${Math.min(r.width - half, Math.max(half, e.clientX - r.left))}px`;
     if (scrub != null) { scrub = t; paint(); }
@@ -1068,10 +1311,65 @@ function setupPlayer(v, next, tok) {
 
   vid.addEventListener("pause", () => { if (thumbWait.length) { clearTimeout(thumbWaitT); thumbWaitT = setTimeout(flushThumbs, 13000); } pumpThumbs(); });
 
+  // ---------------------------------------------------------------- capítulos
+  // Marcas en la barra; b agrega uno donde vas y pide el nombre en el mismo reproductor (también
+  // en pantalla completa). El capítulo se guarda de inmediato, aunque no le pongas nombre.
+  const drawMarks = () => {
+    marksEl.innerHTML = dur ? chap.list.filter((c) => c.t > 0.5 && c.t < dur - 0.5)
+      .map((c) => `<i style="left:${(c.t / dur * 100).toFixed(3)}%"></i>`).join("") : "";
+  };
+  chap.on((why) => { if (why !== "title") drawMarks(); paint(); });
+  let marking = null;          // tiempo del capítulo al que se le está poniendo nombre
+  function mark() {
+    const t = Math.round(pos() * 10) / 10;
+    const near = chap.list.find((c) => Math.abs(c.t - t) < 1);     // uno a menos de 1 s: se renombra ese
+    if (!near) chap.set([...chap.list, { t, title: "" }]);
+    const i = chap.list.findIndex((c) => c.t === (near ? near.t : t));
+    marking = chap.list[i].t;
+    $("#pmark-t").textContent = fmtDur(marking);
+    markIn.value = chap.list[i].title;
+    markIn.placeholder = chap.name(i);
+    markForm.hidden = false;
+    markIn.focus({ preventScroll: true });
+    markIn.select();
+  }
+  const closeMark = (save) => {
+    if (marking == null) return;
+    const t = marking;
+    marking = null;
+    markForm.hidden = true;
+    if (save && markIn.value.trim() !== (chap.list.find((c) => c.t === t)?.title || "")) {
+      chap.set(chap.list.map((c) => (c.t === t ? { t, title: markIn.value } : c)), "title");
+      const li = $(`#ch-list .ch[data-i="${chap.list.findIndex((c) => c.t === t)}"] .ch-name`);
+      if (li) li.value = markIn.value.trim();
+    }
+    if (document.activeElement === markIn) markIn.blur();
+  };
+  markForm.addEventListener("submit", (e) => { e.preventDefault(); closeMark(true); });
+  markIn.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); closeMark(false); } });
+  markIn.addEventListener("blur", () => closeMark(true));
+  // Ctrl + ←: al inicio del capítulo (o al anterior si acabas de entrar) · Ctrl + →: al siguiente
+  const jumpChap = (dir) => {
+    const L = chap.list;
+    if (!L.length) return false;
+    const t = pos(), i = chap.at(t);
+    const to = dir < 0 ? (i >= 0 && t - L[i].t > 2 ? L[i].t : i > 0 ? L[i - 1].t : 0)
+      : i + 1 < L.length ? L[i + 1].t : null;
+    if (to == null) return false;
+    seekTo(to);
+    return true;
+  };
+
   // ------------------------------------------------------------------ teclado
   // k / espacio: pausa · f: pantalla completa · m: silencio · c: subtítulos · t: modo cine · i: estadísticas · r: bucle
+  // b: marcar un capítulo aquí · Ctrl + ← →: capítulo anterior / siguiente
   // ← →: 5 s · j l: 10 s · < >: velocidad · + -: tamaño de subtítulos · 0–9: saltar a 0 %–90 %
   const keys = (e) => {
+    if (e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      if (!jumpChap(e.key === "ArrowLeft" ? -1 : 1)) return false;
+      showUi();
+      return true;
+    }
     if (e.ctrlKey || e.metaKey || e.altKey) return false;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     if (k === "Escape" && !menu.hidden) closeMenu();
@@ -1081,6 +1379,7 @@ function setupPlayer(v, next, tok) {
     else if (k === "c") toggleCc();
     else if (k === "i") toggleStats();
     else if (k === "r") toggleLoop();
+    else if (k === "b") mark();
     else if (k === "+" || k === "=" || k === "-") stepCcSize(k === "-" ? -1 : 1);
     else if (k === "ArrowLeft" || k === "j") seekTo(pos() - (k === "j" ? 10 : 5));
     else if (k === "ArrowRight" || k === "l") seekTo(pos() + (k === "l" ? 10 : 5));
@@ -1090,7 +1389,7 @@ function setupPlayer(v, next, tok) {
     showUi();
     return true;
   };
-  current = { id: v.id, pos, keys };
+  current = { id: v.id, pos, keys, seekTo, mark };
 
   const p = progress[v.id];
   const resumeAt = p && dur && p[0] > 10 && p[0] < dur - 10 ? p[0] : 0;

@@ -439,6 +439,44 @@ def api_video_update(vid):
     return jsonify(video=lib.to_dict(r))
 
 
+def chapters_reply(r):
+    items, source = lib.chapters(r)
+    return jsonify(chapters=items, source=source, file=len(lib.file_chapters(r)))
+
+
+@app.get("/api/videos/<vid>/chapters")
+def api_chapters(vid):
+    return chapters_reply(get_row(vid))
+
+
+@app.put("/api/videos/<vid>/chapters")
+def api_chapters_set(vid):
+    """Guarda la lista completa: [{"t": segundos, "title": "..."}]. Vacía también cuenta
+    (quiere decir "sin capítulos", aunque el archivo traiga los suyos)."""
+    r = get_row(vid)
+    items = (request.get_json(silent=True) or {}).get("chapters")
+    if not isinstance(items, list) or len(items) > 1000:
+        return jsonify(error=t("err.bad_chapters")), 400
+    dur = r["duration"] or 0
+    found = {}
+    for it in items:
+        at = as_float(it.get("t")) if isinstance(it, dict) else None
+        if at is None or at < 0:
+            return jsonify(error=t("err.bad_chapters")), 400
+        at = round(min(at, dur) if dur else at, 1)
+        found[at] = re.sub(r"\s+", " ", str(it.get("title") or "")).strip()[:200]
+    lib.set_chapters(r["fp"], [{"t": k, "title": v} for k, v in sorted(found.items())])
+    return chapters_reply(r)
+
+
+@app.delete("/api/videos/<vid>/chapters")
+def api_chapters_reset(vid):
+    """Olvida los tuyos y vuelve a los que trae el archivo."""
+    r = get_row(vid)
+    lib.set_chapters(r["fp"], None)
+    return chapters_reply(r)
+
+
 @app.post("/api/videos/<vid>/upload")
 def api_upload(vid):
     get_row(vid)
