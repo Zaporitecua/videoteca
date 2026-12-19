@@ -270,12 +270,13 @@ function folderCard(f) {
 function eyebrow(path, tail = "") {
   const parts = path ? path.split("/") : [];
   let acc = "";
-  const items = [parts.length || tail ? `<a href="#/">${tr("home")}</a>` : tr("home")];
+  // cada carpeta de arriba es un enlace para regresar a ella; la actual va resaltada
+  const items = [parts.length || tail ? `<a href="#/">${tr("home")}</a>` : `<span class="here">${tr("home")}</span>`];
   parts.forEach((p, i) => {
     acc = acc ? `${acc}/${p}` : p;
-    items.push(i === parts.length - 1 && !tail ? esc(p) : `<a href="${folderHref(acc)}">${esc(p)}</a>`);
+    items.push(i === parts.length - 1 && !tail ? `<span class="here">${esc(p)}</span>` : `<a href="${folderHref(acc)}">${esc(p)}</a>`);
   });
-  if (tail) items.push(esc(tail));
+  if (tail) items.push(`<span class="here">${esc(tail)}</span>`);
   return `<p class="eyebrow">${items.join('<span class="sl">/</span>')}</p>`;
 }
 

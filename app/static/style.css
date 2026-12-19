@@ -149,9 +149,15 @@ kbd { font: 600 11px var(--text); color: var(--muted); border: 1px solid var(--l
 
 /* portada de cada vista, al modo de los anuncios */
 .hero { padding: 54px 0 8px; }
-.eyebrow { margin: 0; font-size: 12px; letter-spacing: .32em; color: var(--ink-2); }
-.eyebrow a { text-decoration: none; }
-.eyebrow a:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 4px; }
+/* encima del título: las letras grandes (con interlineado menor a 1) se salen hacia arriba de
+   su caja y tapaban los enlaces de la ruta, que no respondían al clic */
+.eyebrow { position: relative; z-index: 1; margin: 0; font-size: 12px; letter-spacing: .32em; color: var(--ink-2); }
+.eyebrow a {
+  padding: 4px 0; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+  text-underline-offset: 4px; transition: color .15s, text-decoration-color .15s;
+}
+.eyebrow a:hover { color: var(--ink); text-decoration-color: currentColor; }
+.eyebrow .here { color: var(--ink); font-weight: 700; }
 .eyebrow .sl { margin: 0 .5em; opacity: .5; letter-spacing: 0; }
 .display {
   margin: 14px 0 0; max-width: 14ch; overflow-wrap: anywhere;
@@ -248,8 +254,6 @@ kbd { font: 600 11px var(--text); color: var(--muted); border: 1px solid var(--l
 .rthumb:hover .rplay, .rthumb:focus-visible .rplay { opacity: 1; transform: none; }
 .rinfo { min-width: 0; }
 .rwhere .bi { margin-right: .6em; letter-spacing: 0; }
-.rwhere a { text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 4px; transition: color .15s, text-decoration-color .15s; }
-.rwhere a:hover { color: var(--ink); text-decoration-color: currentColor; }
 .rtitle { display: block; margin-top: 12px; color: inherit; text-decoration: none; font-size: clamp(24px, 2.6vw, 38px); font-weight: 800; line-height: 1.12; letter-spacing: -.015em; overflow-wrap: anywhere; }
 .rtitle:hover { color: var(--accent); }
 .rline { margin: 12px 0 0; max-width: 60ch; font-size: 15px; font-weight: 300; line-height: 1.6; color: var(--ink-2); }
