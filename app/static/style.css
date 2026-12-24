@@ -369,6 +369,14 @@ input[type=range] { accent-color: var(--accent); }
   background: rgba(15, 12, 14, .88); font: 700 12px var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; opacity: 0; transition: opacity .12s;
 }
 .pc-seek:hover .pc-tip, .pc-seek.drag .pc-tip { opacity: 1; }
+/* vista previa del momento al pasar por la barra (arriba del tiempo) */
+.pc-prev {
+  position: absolute; bottom: 52px; left: 0; transform: translateX(-50%); box-sizing: content-box;
+  border: 2px solid rgba(255, 255, 255, .9); border-radius: 8px; background: #000 no-repeat;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .55); pointer-events: none; opacity: 0; transition: opacity .12s;
+}
+.player:not(.board) .pc-prev { display: none; }
+.pc-seek:hover .pc-prev, .pc-seek.drag .pc-prev { opacity: 1; }
 
 /* menús de velocidad y subtítulos */
 .pc-menu {

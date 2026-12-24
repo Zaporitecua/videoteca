@@ -38,6 +38,10 @@ def env_int(name, default):
         return default
 
 
+def env_on(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on", "si", "sí")
+
+
 # ------------------------------------------------------------------- rutas del equipo
 def to_host(raw):
     """Acepta C:\\Users\\tú\\Videos, C:/Users/..., /mnt/c/Users/... y devuelve la ruta en el equipo."""
@@ -90,7 +94,8 @@ def save_settings(data):
 
 
 lib = Library(DATA_DIR, scan_interval=env_int("SCAN_INTERVAL", 60),
-              jobs=env_int("FFMPEG_JOBS", 2), thumb_width=env_int("THUMB_WIDTH", 960))
+              jobs=env_int("FFMPEG_JOBS", 2), thumb_width=env_int("THUMB_WIDTH", 960),
+              previews=env_on("PREVIEWS"))
 state = {"library": None}  # carpeta actual, como ruta del equipo
 fondo = Fondo(DATA_DIR)
 subs = Subs(DATA_DIR)
@@ -612,6 +617,31 @@ def media_compat(vid):
 
     return Response(stream(), mimetype="video/mp4", direct_passthrough=True,
                     headers={"Cache-Control": "no-store"})
+
+
+# ------------------------------------------------- vista previa de la barra de tiempo
+@app.get("/api/videos/<vid>/board")
+def api_board(vid):
+    r = get_row(vid)
+    if not lib.previews:                        # apagadas (PREVIEWS en .env): la barra muestra solo el tiempo
+        return jsonify(ready=False, none=True)
+    info = lib.board_info(r)
+    lib.board_opened(r["fp"], missing=info is None)     # si falta, la del video que abriste va primero
+    if info is None:
+        return jsonify(ready=False)
+    if not info:                                # sin imagen (solo audio, o ffmpeg no pudo): no hay que esperarla
+        return jsonify(ready=False, none=True)
+    return jsonify(ready=True, src=f"board/{vid}.jpg?v={r['fp'][:10]}", **info)
+
+
+@app.get("/board/<vid>.jpg")
+def board_img(vid):
+    if not lib.previews:
+        abort(404)
+    img = lib.board_paths(get_row(vid)["fp"])[0]
+    if not img.is_file():
+        abort(404)
+    return send_file(img, mimetype="image/jpeg", max_age=30 * 86400)
 
 
 # --------------------------------------------------------------- pistas de audio

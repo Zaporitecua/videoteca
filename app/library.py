@@ -8,16 +8,18 @@ conserva su título y su miniatura.
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
 import threading
 import time
 import unicodedata
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 
 log = logging.getLogger("videoteca")
@@ -39,6 +41,27 @@ COPY_A = {"aac", "mp3", "opus"}
 CHUNK = 256 * 1024
 FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
 LOW = ["nice", "-n", "15"]  # trabajo en segundo plano: no le quita CPU a la reproducción
+
+
+def _idle_io():
+    """ionice -c3: el disco solo se lee cuando nadie más lo está leyendo. Se usa si existe y el
+    sistema lo deja (algunos contenedores no); si no, ffmpeg corre igual sin él."""
+    if not shutil.which("ionice"):
+        return []
+    try:
+        ok = subprocess.run(["ionice", "-c3", "true"], capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    return ["ionice", "-c3"] if ok else []
+
+
+IDLE_IO = _idle_io()
+# Vista previa de la barra de tiempo: hasta BOARD_MAX cuadros chiquitos en una sola imagen
+BOARD_V, BOARD_MAX, BOARD_COLS, BOARD_SIDE = 1, 200, 10, 160
+# Son opcionales (PREVIEWS=1). La del video que abres, si aún no está, se hace aunque lo estés
+# viendo: empieza BOARD_DELAY s después de abrirlo para no estorbarle mientras carga, y lee a lo
+# más BOARD_BW bytes por segundo para que no se trabe. Las demás, sin tope y solo sin reproducción.
+BOARD_DELAY, BOARD_BW = 6, 25 * 1024 * 1024
 # Copiando el video, ffmpeg busca 3/23 s antes del -ss cuando el video trae cuadros B (casi
 # todo H.264). Con +0.16 s cae en el keyframe que está en t o justo antes, no en el anterior.
 COMPAT_NUDGE = 0.16
@@ -131,10 +154,11 @@ def fill_filter(src, w, h, pre=""):
 
 
 class Library:
-    def __init__(self, data_dir, scan_interval=60, jobs=2, thumb_width=960):
+    def __init__(self, data_dir, scan_interval=60, jobs=2, thumb_width=960, previews=False):
         self.data = Path(data_dir)
         self.thumbs = self.data / "thumbs"
         self.frames = self.data / "cache" / "frames"
+        self.boards = self.data / "cache" / "boards"
         for d in (self.thumbs, self.frames):
             d.mkdir(parents=True, exist_ok=True)
         self.dbfile = str(self.data / "videoteca.db")
@@ -180,6 +204,12 @@ class Library:
         self._fp_locks = defaultdict(threading.Lock)
         self._file_chapters = {}    # huella -> capítulos que trae el archivo (no cambian)
         self._audio = {}            # huella -> pistas de audio del archivo
+        self.previews = previews    # vistas previas de la barra de tiempo (apagadas por defecto)
+        self.bq = deque()           # las que faltan, en segundo plano
+        self.bcond = threading.Condition()
+        self.board_open = None      # la huella del video abierto en el reproductor
+        self.board_urgent = None    # ...si su vista previa todavía no está y hay que hacerla ya
+        self.board_since = 0.0
 
     # ------------------------------------------------------------- base de datos
     def _db(self):
@@ -211,6 +241,8 @@ class Library:
         for i in range(self.jobs):
             threading.Thread(target=self._probe_loop, name=f"analisis-{i}", daemon=True).start()
         threading.Thread(target=self._thumb_loop, name="miniaturas", daemon=True).start()
+        if self.previews:
+            threading.Thread(target=self._board_loop, name="vistas-previas", daemon=True).start()
 
     def set_root(self, path):
         """Cambia la carpeta de videos en caliente. Títulos y miniaturas se conservan (van por huella)."""
@@ -416,6 +448,8 @@ class Library:
                  info.get("vcodec"), info.get("acodec"), info.get("vindex"), info.get("cover"),
                  rel, st.st_size))
         self._prerender(fp)
+        if self.previews:
+            self.want_board(fp)
 
     def _clean_frames(self, max_age=6 * 3600):
         limit = time.time() - max_age
@@ -448,6 +482,147 @@ class Library:
             finally:
                 with self.lock:
                     self.tpending.discard(fp)
+
+    # ------------------------------------- vista previa al pasar por la barra de tiempo
+    # Como en YouTube: un cuadro chiquito cada tantos segundos, todos en un solo JPG en
+    # cuadrícula (unos cientos de KB por video). ffmpeg tiene que leer el archivo completo
+    # (decodifica solo los keyframes), por eso son opcionales: la primera vez se recorre toda
+    # la videoteca, una por una y solo mientras no estás viendo nada (si pones algo, la que va
+    # a medias se cancela y sigue después). Ya hechas no se vuelven a hacer; luego solo las
+    # de los videos nuevos.
+    def board_paths(self, fp):
+        return self.boards / f"{fp}-v{BOARD_V}.jpg", self.boards / f"{fp}-v{BOARD_V}.json"
+
+    def board_info(self, r):
+        """Datos de la cuadrícula ({} si ese archivo no lleva: sin video o sin duración), o None si aún no está."""
+        img, meta = self.board_paths(r["fp"])
+        try:
+            info = json.loads(meta.read_text())
+        except (OSError, ValueError):
+            return None
+        return info if not info or img.is_file() else None
+
+    def want_board(self, fp):
+        """Pone la vista previa de un video al final de la fila (segundo plano)."""
+        with self.bcond:
+            if fp not in self.bq:
+                self.bq.append(fp)
+                self.bcond.notify()
+
+    def board_opened(self, fp, missing):
+        """El reproductor abrió este video; si su vista previa falta, se hace ya (antes que las demás)."""
+        with self.bcond:
+            if fp == self.board_open:
+                return                          # el mismo (la página pregunta cada tanto)
+            self.board_open = fp
+            if missing:
+                self.board_urgent, self.board_since = fp, time.time()
+                self.bcond.notify()
+
+    def _board_backlog(self):
+        try:   # las que faltan de videos que ya estaban (las de los nuevos llegan desde _probe)
+            for row in self._q("SELECT fp FROM files WHERE probed=1 AND vindex IS NOT NULL AND duration > 0 "
+                               "GROUP BY fp ORDER BY MAX(added) DESC"):
+                if not self.board_paths(row["fp"])[1].is_file():
+                    self.want_board(row["fp"])
+        except Exception:
+            log.exception("no se pudo revisar qué vistas previas faltan")
+
+    def _board_loop(self):
+        start, backlog = time.time(), False
+        while True:
+            if not backlog and time.time() - start > 15:     # deja arrancar primero al escaneo
+                backlog = True
+                self._board_backlog()
+            with self.bcond:
+                fp, urgent, nap = None, False, None if backlog else 5
+                if self.board_urgent:
+                    wait = self.board_since + BOARD_DELAY - time.time()
+                    if wait <= 0:
+                        fp, urgent, self.board_urgent = self.board_urgent, True, None
+                    else:
+                        nap = wait              # deja que el video cargue primero
+                if fp is None and self.bq:
+                    if self.board_urgent or self.busy():
+                        nap = min(nap or 2, 2)  # estás viendo algo: las demás esperan
+                    else:
+                        fp = self.bq.popleft()
+                if fp is None:
+                    self.bcond.wait(nap)
+                    continue
+            done = True
+            try:
+                r = self.row(fp)
+                if r is not None and self.board_info(r) is None:
+                    done = self._make_board(r, urgent)
+            except Exception:
+                log.exception("no se pudo hacer la vista previa de %s", fp)
+            if not done:
+                with self.bcond:
+                    if fp not in self.bq:
+                        self.bq.appendleft(fp)  # se interrumpió: sigue después, en segundo plano
+
+    def _make_board(self, r, urgent=False):
+        """True si quedó lista (o si ese archivo no lleva); False si se interrumpió."""
+        self.boards.mkdir(parents=True, exist_ok=True)
+        img, meta = self.board_paths(r["fp"])
+        dur = r["duration"] or 0
+        if r["vindex"] is None or dur <= 0:
+            meta.write_text("{}")
+            return True
+        src = self.path_of(r)
+        if not src.is_file():
+            return True     # disco desconectado o archivo movido: se reintenta en el próximo arranque
+        every = max(2.0, round(dur / BOARD_MAX, 2))
+        count = min(BOARD_MAX, int(dur // every) + 1)
+        rows = math.ceil(count / BOARD_COLS)
+        w, h = r["width"] or 16, r["height"] or 9
+        if w >= h:
+            tw, th = BOARD_SIDE, max(2, round(BOARD_SIDE * h / w / 2) * 2)
+        else:
+            tw, th = max(2, round(BOARD_SIDE * w / h / 2) * 2), BOARD_SIDE
+        tmp, logf = img.with_name(f".{img.name}"), img.with_name(f".{img.stem}.log")
+        fp = r["fp"]
+        rate = []
+        if urgent:      # -readrate va en "veces la velocidad del video": sale de cuánto pesa cada segundo
+            per_s = (r["size"] or 0) / dur
+            rate = ["-readrate", str(round(max(10, min(200, BOARD_BW / per_s)), 1) if per_s else "40")]
+        cmd = LOW + IDLE_IO + [
+            "ffmpeg", "-nostdin", "-hide_banner", "-v", "verbose", "-y", "-skip_frame", "nokey", *rate,
+            "-i", str(src), "-map", f"0:{r['vindex']}", "-an", "-sn",
+            # eof_action=pass: si el video tiene un solo keyframe, fps no lo tiraría
+            "-vf", f"fps=fps=1/{every}:eof_action=pass,scale={tw}:{th},tile={BOARD_COLS}x{rows}",
+            "-frames:v", "1", "-q:v", "6", "-f", "image2", str(tmp)]
+        with open(logf, "wb") as err:
+            p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err)
+            start = time.time()
+            while p.poll() is None:
+                # la del video abierto se deja si te cambias a otro; las demás, también si
+                # empiezas a ver algo o abres un video cuya vista previa falta
+                mine = fp == self.board_open
+                stop = not mine if urgent else (not mine and (self.busy() or self.board_urgent is not None))
+                if stop or time.time() - start > 1800:
+                    p.kill()
+                    p.wait()
+                    tmp.unlink(missing_ok=True)
+                    logf.unlink(missing_ok=True)
+                    return not stop             # 30 min sin terminar: se da por perdida
+                time.sleep(0.5)
+        # Cuántos cuadros salieron de verdad: después del último keyframe ya no hay (y si el
+        # video tiene uno solo, sale uno). La barra no pide más allá de esos.
+        out = logf.read_text(errors="replace")
+        made = re.findall(r"Parsed_fps_\d+ @ \S+\] \d+ frames in, (\d+) frames out", out)
+        logf.unlink(missing_ok=True)
+        if p.returncode != 0 or not tmp.is_file():
+            last = [ln for ln in out.splitlines() if ln.strip()][-1:]
+            log.warning("sin vista previa para %s: %s", r["path"], last[0] if last else f"código {p.returncode}")
+            tmp.unlink(missing_ok=True)
+            meta.write_text("{}")           # no se pudo (archivo raro): no se vuelve a intentar
+            return True
+        tmp.replace(img)
+        count = max(1, min(count, int(made[-1]) if made else count))
+        meta.write_text(json.dumps({"every": every, "count": count, "cols": BOARD_COLS, "rows": rows, "w": tw, "h": th}))
+        return True
 
     # ------------------------------------------------------------------ consultas
     SELECT = ("SELECT f.*, m.title, m.thumb_mode, m.thumb_time, COALESCE(m.ver, 0) AS ver "

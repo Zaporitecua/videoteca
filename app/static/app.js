@@ -829,7 +829,7 @@ function playerHtml(v, next) {
     <div class="pc" id="pc">
       <div class="pc-seek" id="pc-seek" aria-label="${tr("watch.position")}">
         <div class="pc-rail"><i class="pc-buf" id="pc-buf"></i><i class="pc-done" id="pc-done"></i><span class="pc-marks" id="pc-marks"></span></div>
-        <i class="pc-knob" id="pc-knob"></i><span class="pc-tip" id="pc-tip"></span>
+        <i class="pc-knob" id="pc-knob"></i><span class="pc-prev" id="pc-prev"></span><span class="pc-tip" id="pc-tip"></span>
       </div>
       <div class="pc-row">
         ${b("play", "play-fill", ` title="${tr("pc.play")}"`)}
@@ -949,6 +949,43 @@ function setupPlayer(v, next, tok, chap) {
     paint(); showUi();
   };
   const tAt = (x) => { const r = seekEl.getBoundingClientRect(); return dur * Math.min(1, Math.max(0, (x - r.left) / r.width)); };
+
+  // Vista previa al pasar por la barra, como en YouTube: una sola imagen con cuadros chiquitos
+  // del video. El servidor la arma la primera vez que abres el video y la guarda; mientras no
+  // esté, la barra solo muestra el tiempo y se vuelve a preguntar cada tanto.
+  const prevEl = $("#pc-prev");
+  let board = null, boardT = null, boardWait = 3000;
+  const loadBoard = async () => {
+    const d = await api(`api/videos/${v.id}/board`).catch(() => null);
+    if (tok !== token || d?.none) return;
+    if (!d?.ready) {                  // la de este video se está haciendo: se pregunta seguido al principio
+      boardT = setTimeout(loadBoard, boardWait);
+      boardWait = Math.min(10000, boardWait * 1.3);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      if (tok !== token) return;
+      board = d;
+      prevEl.style.backgroundImage = `url("${d.src}")`;
+      box.classList.add("board");
+    };
+    img.src = d.src;
+  };
+  if (v.has_video && dur) loadBoard();
+  const showPrev = (t, x, r) => {
+    if (!board) return;
+    // más grande en pantalla completa, sin pasarse de lo que da la imagen
+    const s = Math.min(1.5, Math.max(0.9, (box.clientWidth * 0.2) / Math.max(board.w, board.h)));
+    const w = Math.round(board.w * s), h = Math.round(board.h * s);
+    const i = Math.min(board.count - 1, Math.floor(t / board.every));
+    Object.assign(prevEl.style, {
+      width: `${w}px`, height: `${h}px`,
+      backgroundSize: `${board.cols * w}px ${board.rows * h}px`,
+      backgroundPosition: `${-(i % board.cols) * w}px ${-Math.floor(i / board.cols) * h}px`,
+      left: `${Math.min(r.width - w / 2 - 2, Math.max(w / 2 + 2, x))}px`,     // + el borde
+    });
+  };
   seekEl.addEventListener("pointermove", (e) => {
     if (!dur) return;
     const r = seekEl.getBoundingClientRect(), t = tAt(e.clientX);
@@ -956,6 +993,7 @@ function setupPlayer(v, next, tok, chap) {
     tip.textContent = ci >= 0 ? `${chap.name(ci)} · ${fmtDur(t)}` : fmtDur(t);
     const half = tip.offsetWidth / 2;
     tip.style.left = `${Math.min(r.width - half, Math.max(half, e.clientX - r.left))}px`;
+    showPrev(t, e.clientX - r.left, r);
     if (scrub != null) { scrub = t; paint(); }
   });
   seekEl.addEventListener("pointerdown", (e) => {
@@ -1525,6 +1563,7 @@ function setupPlayer(v, next, tok, chap) {
   cleanup = () => {
     clearInterval(watchdog);
     clearInterval(statsT);
+    clearTimeout(boardT);
     cancelAnimationFrame(hzRaf);
     clearTimeout(uiTimer);
     if (vid.currentTime) saveProgress(v.id, pos(), dur);

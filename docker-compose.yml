@@ -20,6 +20,9 @@ services:
       APP_USER: "admin"
       APP_PASSWORD: ""           # if set, the browser asks for user and password (Basic Auth)
       MAX_UPLOAD_MB: "64"        # largest background image that can be uploaded (a 4K PNG fits)
+      # Previews on the progress bar, like YouTube. Off unless PREVIEWS=1 in .env: read what
+      # they cost in .env.example before turning them on.
+      PREVIEWS: ${PREVIEWS:-0}
     volumes:
       # Your drives, READ-ONLY: the app never modifies your files.
       # To narrow it down, put something like HOST_DIR=/mnt/c/Users/YOUR_USER in .env
