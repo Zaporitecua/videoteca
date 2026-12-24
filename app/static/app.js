@@ -36,6 +36,17 @@ let refreshView = null;  // recarga la vista actual sin perder el reproductor
 let token = 0;           // descarta respuestas de vistas que ya se cerraron
 let current = null;      // reproductor activo: { id, pos() }
 
+// Pantalla completa: se le pide a la página entera (no al reproductor) y el reproductor la
+// llena con CSS (html.pfs). Así sobrevive al cambio de video: el reproductor se rehace al pasar
+// al siguiente, y el navegador solo deja volver a entrar tras un clic o una tecla, no al
+// terminar un video. Al salir a otra página (o si el video no carga) se quita.
+const fsRoot = document.documentElement;
+const fsEl = () => document.fullscreenElement || document.webkitFullscreenElement;
+const syncPfs = () => fsRoot.classList.toggle("pfs", fsEl() === fsRoot);
+document.addEventListener("fullscreenchange", syncPfs);
+document.addEventListener("webkitfullscreenchange", syncPfs);
+const leaveFs = () => { if (fsEl() === fsRoot) (document.exitFullscreen || document.webkitExitFullscreen).call(document); };
+
 // ---------------------------------------------------------------- formato ---
 function fmtBytes(n) {
   if (n == null) return "";
@@ -465,6 +476,7 @@ async function showWatch(id, tok) {
   let data;
   try { data = await api(`api/videos/${id}`); } catch (err) {
     if (tok !== token) return;
+    leaveFs();
     view.innerHTML = `<p class="empty">${esc(err.message)} <a class="serif" href="#/">${tr("watch.back")}</a></p>`;
     return;
   }
@@ -1196,17 +1208,16 @@ function setupPlayer(v, next, tok, chap) {
   });
 
   // ------------------------------------------------- pantalla completa e imagen en imagen
-  const fsEl = () => document.fullscreenElement || document.webkitFullscreenElement;
   const toggleFs = () => {
     if (fsEl()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
-    else if (box.requestFullscreen) box.requestFullscreen().catch(() => {});
-    else if (box.webkitRequestFullscreen) box.webkitRequestFullscreen();
+    else if (fsRoot.requestFullscreen) fsRoot.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+    else if (fsRoot.webkitRequestFullscreen) fsRoot.webkitRequestFullscreen();
     else if (vid.webkitEnterFullscreen) vid.webkitEnterFullscreen();     // iPhone: el reproductor del sistema
   };
   // los avisos viven fuera del reproductor: en pantalla completa se meten en él para que se vean
   const toastHost = $("#toasts");
   const onFs = () => {
-    const on = fsEl() === box, b = pcb("fs");
+    const on = fsEl() === fsRoot, b = pcb("fs");
     box.classList.toggle("fs", on);
     (on ? box : document.body).appendChild(toastHost);
     b.innerHTML = `<i class="bi bi-fullscreen${on ? "-exit" : ""}"></i>`;
@@ -1214,6 +1225,7 @@ function setupPlayer(v, next, tok, chap) {
   };
   document.addEventListener("fullscreenchange", onFs);
   document.addEventListener("webkitfullscreenchange", onFs);
+  onFs();         // si vienes del video anterior en pantalla completa, este ya arranca así
   const togglePip = () => {
     (document.pictureInPictureElement ? document.exitPictureInPicture() : vid.requestPictureInPicture()).catch(() => {});
   };
@@ -1571,8 +1583,7 @@ function setupPlayer(v, next, tok, chap) {
     cancelAnimationFrame(raf);
     document.removeEventListener("fullscreenchange", onFs);
     document.removeEventListener("webkitfullscreenchange", onFs);
-    document.body.appendChild(toastHost);
-    if (fsEl() === box) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    document.body.appendChild(toastHost);     // la pantalla completa se queda: route() decide
     vid.pause();
     vid.removeAttribute("src");
     vid.load();
@@ -2041,6 +2052,7 @@ function route() {
   const arg = rest.map((p) => { try { return decodeURIComponent(p); } catch { return p; } }).join("/");
   if (kind !== "s") $("#q").value = "";
   view.classList.toggle("wide", kind === "v");
+  if (!(kind === "v" && arg)) leaveFs();      // de un video a otro se queda en pantalla completa
   if (kind === "v" && arg) return showWatch(arg, token);
   if (kind === "s" && arg) return showSearch(arg, token);
   if (kind === "f" && arg) return showBrowse(arg, token);

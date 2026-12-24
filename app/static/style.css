@@ -437,6 +437,15 @@ input[type=range] { accent-color: var(--accent); }
 .pspin { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; font-size: 44px; color: rgba(255, 255, 255, .85); opacity: 0; pointer-events: none; transition: opacity .2s; }
 .player.wait .pspin { opacity: 1; }
 .player.fs { border-radius: 0; box-shadow: none; }
+/* Pantalla completa (es de la página entera, ver fsRoot en app.js): el reproductor la llena y
+   un fondo negro tapa lo demás, también en el instante en que se cambia al siguiente video. */
+html.pfs { overflow: hidden; }
+html.pfs #view { z-index: 100; }
+html.pfs #view::before { content: ""; position: fixed; inset: 0; z-index: 40; background: #000; }
+html.pfs #view .player {
+  position: fixed; inset: 0; z-index: 50; width: auto; height: auto; min-height: 0; aspect-ratio: auto;
+  border-radius: 0; box-shadow: none;
+}
 .player #toasts { top: 20px; bottom: auto; }       /* en pantalla completa: arriba, lejos de los controles */
 .player.fs .cine-btn { display: none; }
 
