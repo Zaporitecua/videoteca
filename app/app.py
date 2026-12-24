@@ -634,6 +634,28 @@ def api_board(vid):
     return jsonify(ready=True, src=f"board/{vid}.jpg?v={r['fp'][:10]}", **info)
 
 
+def boards_payload():
+    u = lib.board_usage()
+    block = lib.board_cleanup_block() if u["unused"] else None
+    return {"enabled": lib.previews, "stored": u["stored"], "stored_bytes": u["stored_bytes"],
+            "unused": u["unused"], "unused_bytes": u["unused_bytes"], "blocked": t(block) if block else None}
+
+
+@app.get("/api/boards")
+def api_boards():
+    return jsonify(boards_payload())
+
+
+@app.delete("/api/boards/unused")
+def api_boards_clean():
+    block = lib.board_cleanup_block()
+    if block:
+        return jsonify(error=t(block)), 409
+    n, freed = lib.clean_boards()
+    log.info("vistas previas sin usar borradas: %d (%d bytes)", n, freed)
+    return jsonify(deleted=n, freed=freed, **boards_payload())
+
+
 @app.get("/board/<vid>.jpg")
 def board_img(vid):
     if not lib.previews:

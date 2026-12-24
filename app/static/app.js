@@ -1847,6 +1847,12 @@ async function openSettings() {
       <p class="ed-note" id="st-prog"></p>
       <button type="button" class="chip" id="st-clear"><i class="bi bi-eraser"></i> ${tr("st.progress_clear")}</button>
     </div>
+
+    <span class="lab">${tr("st.boards")}</span>
+    <div class="st-row">
+      <p class="ed-note" id="st-boards"><i class="bi bi-arrow-repeat spin"></i></p>
+      <button type="button" class="chip" id="st-boards-clear" disabled><i class="bi bi-trash3"></i> ${tr("st.boards_clear")}</button>
+    </div>
   </form>`;
   modal.classList.remove("d-none");
   document.body.classList.add("locked");
@@ -1904,6 +1910,40 @@ async function openSettings() {
     }
   });
   $("#st-clear").addEventListener("click", () => { if (clearProgress()) progText(); });
+
+  // ------------------------------------------------- vistas previas que sobran
+  // Las de videos que ya borraste se quedan (a propósito: un disco desconectado no las borra);
+  // aquí se limpian a mano. El servidor se niega si no puede ver la carpeta de videos.
+  let boards = null;
+  const mb = (b) => fmtBytes(b).toLowerCase();
+  const boardsText = (d) => {
+    boards = d;
+    const note = $("#st-boards"), clear = $("#st-boards-clear");
+    let txt;
+    if (!d.enabled) txt = d.unused ? tr("st.boards_off_n", { n: d.unused, size: mb(d.unused_bytes) }) : tr("st.boards_off");
+    else if (!d.stored && !d.unused) txt = tr("st.boards_none");
+    else {
+      txt = tr("st.boards_n", { n: d.stored, size: mb(d.stored_bytes) }) + " "
+        + (d.unused ? tr("st.boards_unused", { n: d.unused, size: mb(d.unused_bytes) }) : tr("st.boards_unused_none"));
+    }
+    note.innerHTML = esc(txt) + (d.unused && d.blocked ? ` <em>${esc(d.blocked)}</em>` : "");
+    clear.disabled = !d.unused || !!d.blocked;
+  };
+  api("api/boards").then(boardsText).catch(() => { $("#st-boards").textContent = ""; });
+  $("#st-boards-clear").addEventListener("click", async (e) => {
+    const b = boards, btn = e.currentTarget;
+    if (!b?.unused) return;
+    if (!confirm(tr(b.enabled ? "boards.confirm" : "boards.confirm_off", { n: b.unused, size: mb(b.unused_bytes) }))) return;
+    btn.disabled = true;
+    try {
+      const r = await api("api/boards/unused", { method: "DELETE" });
+      boardsText(r);
+      toast(tr("boards.cleared"), tr("boards.cleared_sub", { size: mb(r.freed) }), false, "bi-trash3");
+    } catch (err) {
+      btn.disabled = false;
+      toast(tr("st.boards_fail"), err.message, true);
+    }
+  });
 
   // ------------------------------------------------------------- fondo
   const bgMsg = (txt, bad = false) => { const el = $("#bg-msg"); el.innerHTML = txt; el.classList.toggle("bad", bad); };

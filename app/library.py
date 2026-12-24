@@ -490,6 +490,68 @@ class Library:
     # la videoteca, una por una y solo mientras no estás viendo nada (si pones algo, la que va
     # a medias se cancela y sigue después). Ya hechas no se vuelven a hacer; luego solo las
     # de los videos nuevos.
+    # No se borran solas cuando un video desaparece, a propósito: si el disco de los videos no
+    # está conectado, para la app "desaparecen" todos, y al volver habría que rehacerlas todas.
+    # Las que sobran (videos que borraste) se limpian a mano desde ajustes.
+    BOARD_NAME = re.compile(r"^(\.?)([0-9a-f]+)-v(\d+)\.(jpg|json|log)$")
+
+    def board_usage(self):
+        """Vistas previas guardadas y cuáles no usa nadie: las de videos que ya no están en la
+        videoteca (todas, si están apagadas) y restos de alguna que se cortó a medias."""
+        in_use = set()
+        if self.previews:
+            in_use = {r["fp"] for r in self._q("SELECT DISTINCT fp FROM files WHERE fp IS NOT NULL")}
+        stale = time.time() - 7200      # una que se está haciendo no tarda tanto
+        done, done_b, unused, unused_b, files = set(), 0, set(), 0, []
+        for p in (self.boards.iterdir() if self.boards.is_dir() else []):
+            m = self.BOARD_NAME.match(p.name)
+            if not m:
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            temp, fp, ver = m.group(1) == ".", m.group(2), int(m.group(3))
+            if temp and st.st_mtime > stale:
+                continue
+            if not temp and m.group(4) == "json":
+                done.add(fp)
+            if not temp:
+                done_b += st.st_size
+            if temp or fp not in in_use or ver != BOARD_V:
+                unused.add(fp)
+                unused_b += st.st_size
+                files.append(p)
+        return {"stored": len(done), "stored_bytes": done_b, "unused": len(unused),
+                "unused_bytes": unused_b, "files": files}
+
+    def board_cleanup_block(self):
+        """Por qué no es seguro limpiar ahorita (llave de i18n), o None. Si la carpeta de videos
+        no está, o el índice todavía no se arma, parecería que ningún video usa la suya."""
+        if not self.previews:
+            return None                 # apagadas: ninguna se usa, da igual qué videos haya
+        root = self.root
+        if root is None or not root.is_dir():
+            return "err.boards_no_root"
+        if not self.full_done:
+            return "err.boards_scanning"
+        if not self._q("SELECT 1 FROM files LIMIT 1"):
+            return "err.boards_empty"
+        return None
+
+    def clean_boards(self):
+        """Borra las que no se usan. Devuelve (cuántos videos, bytes liberados)."""
+        u = self.board_usage()
+        freed = 0
+        for p in u["files"]:
+            try:
+                size = p.stat().st_size
+                p.unlink()
+                freed += size
+            except OSError:
+                pass
+        return u["unused"], freed
+
     def board_paths(self, fp):
         return self.boards / f"{fp}-v{BOARD_V}.jpg", self.boards / f"{fp}-v{BOARD_V}.json"
 
